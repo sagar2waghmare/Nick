@@ -71,7 +71,7 @@ async function fetchUpstream(
   try {
     const response = await fetch(upstreamUrl(source, type, id), {
       method: "GET",
-      headers: { Accept: "application/json", "User-Agent": "StreamOptimizer/0.1.0" },
+      headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
       redirect: "follow",
       signal: controller.signal
     });
