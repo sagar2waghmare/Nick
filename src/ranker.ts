@@ -21,11 +21,11 @@ function isLandingPageHost(item: NormalizedStream): boolean {
   if (!item.stream.url || isP2P(item)) return false;
   try {
     const host = new URL(item.stream.url).hostname.toLowerCase();
-    return /(^|\\.)hubcloud\\./.test(host) ||
-      /(^|\\.)gdflix\\./.test(host) ||
-      /(^|\\.)filepress\\./.test(host) ||
-      /(^|\\.)gdtot\\./.test(host) ||
-      /(^|\\.)vcloud\\./.test(host);
+    return /(^|\.)hubcloud\./.test(host) ||
+      /(^|\.)gdflix\./.test(host) ||
+      /(^|\.)filepress\./.test(host) ||
+      /(^|\.)gdtot\./.test(host) ||
+      /(^|\.)vcloud\./.test(host);
   } catch {
     return false;
   }
