@@ -1,18 +1,19 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "stream-optimizer",
+  "name": "shiny-mud-1f53",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-14",
   "workers_dev": true,
   "kv_namespaces": [
     {
       "binding": "HOST_HEALTH",
-      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+      "id": "01de5ff17f0348ea889376c47980d96d"
     }
   ],
   "vars": {
-    "ADDON_NAME": "Stream Optimizer",
-    "ADDON_VERSION": "0.1.0",
-    "UPSTREAMS_JSON": "[{\"id\":\"nuviogdrive\",\"name\":\"Nuvio GDrive\",\"baseUrl\":\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"trustedDirect\",\"enabled\":true}]"
+      "ADDON_NAME": "Stream Optimizer",
+      "ADDON_VERSION": "0.1.0",
+      "EXCLUDE_KEYWORDS": "cam,hdcam,ts,telesync,predvd",
+      "UPSTREAMS_JSON": "[{\"id\":\"nuviogdrive\",\"name\":\"Nuvio GDrive\",\"baseUrl\":\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"trustedDirect\",\"enabled\":true}]"
   }
 }
