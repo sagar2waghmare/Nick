@@ -13,6 +13,6 @@
   "vars": {
     "ADDON_NAME": "Stream Optimizer",
     "ADDON_VERSION": "0.1.0",
-    "UPSTREAMS_JSON": "[{\\"id\\":\\"nuviogdrive\\",\\"name\\":\\"Nuvio GDrive\\",\\"baseUrl\\":\\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\\",\\"kind\\":\\"direct\\",\\"probePolicy\\":\\"trustedDirect\\",\\"enabled\\":true}]"
+    "UPSTREAMS_JSON": "[{\"id\":\"nuviogdrive\",\"name\":\"Nuvio GDrive\",\"baseUrl\":\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"trustedDirect\",\"enabled\":true}]"
   }
 }
