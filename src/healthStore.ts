@@ -4,6 +4,8 @@ export const HOST_COOLDOWN_MS = 900_000;
 export const HOST_WRITE_THROTTLE_MS = 600_000;
 export const CONSECUTIVE_FAILURE_LIMIT = 3;
 
+const recentFailureStreak = new Map<string, number>();
+
 const EMPTY: HostHealthRecord = {
   okCount: 0,
   failCount: 0,
@@ -52,6 +54,7 @@ export async function recordHostProbe(
   now = Date.now()
 ): Promise<HostHealthRecord> {
   if (!hostname.trim()) return { ...EMPTY };
+  const hostKey = key(hostname);
   const previous = await getHostHealth(env, hostname);
   const wasInCooldown = previous.cooldownUntil > now;
   const expiredCooldown = previous.cooldownUntil > 0 && !wasInCooldown;
@@ -64,6 +67,7 @@ export async function recordHostProbe(
   };
 
   if (outcome === "PASS") {
+    recentFailureStreak.delete(hostKey);
     next.okCount += 1;
     next.consecutiveFails = 0;
     if (typeof ttfbMs === "number" && Number.isFinite(ttfbMs)) {
@@ -73,7 +77,9 @@ export async function recordHostProbe(
     }
   } else {
     next.failCount += 1;
-    next.consecutiveFails += 1;
+    const streak = Math.max(previous.consecutiveFails, recentFailureStreak.get(hostKey) ?? 0) + 1;
+    recentFailureStreak.set(hostKey, streak);
+    next.consecutiveFails = streak;
     if (!wasInCooldown && next.consecutiveFails >= CONSECUTIVE_FAILURE_LIMIT) {
       next.cooldownUntil = now + HOST_COOLDOWN_MS;
     }

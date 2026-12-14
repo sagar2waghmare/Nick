@@ -117,7 +117,23 @@ app.get("/", c => c.json({
   name: addonName(c.env),
   version: addonVersion(c.env),
   status: "ok",
-  phase: 4,
+  phase: 5,
+  adapters: getUpstreams(c.env).map(source => ({
+    id: source.id,
+    name: source.name,
+    kind: source.kind,
+    probePolicy: source.probePolicy,
+    enabled: source.enabled
+  })),
+  probePolicy: {
+    maxProbesPerRequest: 3,
+    timeoutMs: 1200,
+    globalDeadlineMs: GLOBAL_DEADLINE_MS,
+    minimumRemainingBeforeProbeMs: 900
+  },
+  kv: { HOST_HEALTH: { bound: Boolean(c.env.HOST_HEALTH) } },
+  excludeKeywords: (c.env.EXCLUDE_KEYWORDS ?? "")
+    .split(",").map(value => value.trim()).filter(Boolean),
   endpoints: { manifest: "/manifest.json", stream: "/stream/:type/:id" }
 }));
 
@@ -163,6 +179,7 @@ app.get("/stream/:type/:id", async c => {
     GLOBAL_DEADLINE_MS
   );
 
+  const requestStartedAt = Date.now();
   try {
     const upstreamResults = await runWithConcurrency(
       upstreams,
@@ -171,12 +188,27 @@ app.get("/stream/:type/:id", async c => {
     );
     const normalized = normalizeUpstreamResults(upstreamResults);
     const unique = deduplicateStreams(normalized);
-    const probes = await probeStreams(unique, c.env, controller.signal);
-    const ranked = await scoreStreams(unique, probes, c.env);
+    const elapsed = Date.now() - requestStartedAt;
+    const remaining = GLOBAL_DEADLINE_MS - elapsed;
+    const probes = remaining >= 900
+      ? await probeStreams(unique, c.env, controller.signal)
+      : new Map();
+    let ranked = await scoreStreams(unique, probes, c.env);
+    let fallback = false;
+
+    // Keep valid upstream candidates available during transient probe failures.
+    if (ranked.length === 0 && unique.length > 0) {
+      ranked = await scoreStreams(unique, new Map(), c.env);
+      fallback = ranked.length > 0;
+    }
 
     const streams = ranked.map(entry => ({
       ...entry.item.stream,
-      name: addBadge(entry.item.stream.name, entry.item.sourceName, entry.badge)
+      name: addBadge(
+        entry.item.stream.name,
+        entry.item.sourceName,
+        fallback ? "[Fallback]" : entry.badge
+      )
     }));
 
     return c.json({ streams }, 200, { "Cache-Control": "no-store" });
