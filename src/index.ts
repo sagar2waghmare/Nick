@@ -69,12 +69,16 @@ async function fetchUpstream(
   );
 
   try {
-    const response = await fetch(upstreamUrl(source, type, id), {
+    const requestUrl = upstreamUrl(source, type, id);
+    const requestInit: RequestInit = {
       method: "GET",
       headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
       redirect: "follow",
       signal: controller.signal
-    });
+    };
+    const response = source.id === "nuviogdrive" && env.NUVIO_GDRIVE
+      ? await env.NUVIO_GDRIVE.fetch(requestUrl, requestInit)
+      : await fetch(requestUrl, requestInit);
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
