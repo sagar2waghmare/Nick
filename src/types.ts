@@ -15,6 +15,7 @@ export interface Env {
   ADDON_NAME?: string;
   ADDON_VERSION?: string;
   UPSTREAMS_JSON?: string;
+  EXCLUDE_KEYWORDS?: string;
   HOST_HEALTH?: KVNamespace;
 }
 
@@ -74,6 +75,15 @@ export interface HostHealthRecord {
   emaTtfbMs: number | null;
   cooldownUntil: number;
   updatedAt: number;
+}
+
+export interface RankedStream {
+  item: NormalizedStream;
+  probe?: ProbeResult;
+  score: number;
+  streamClass: "direct-primary" | "direct-unknown" | "p2p" | "degraded";
+  badge: string;
+  originalIndex: number;
 }
 
 export interface AddonManifest {

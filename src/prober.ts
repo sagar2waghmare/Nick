@@ -10,6 +10,7 @@ import {
 } from "./types";
 
 const MAX_RANGE_BYTES = 32 * 1024;
+const MAX_REDIRECT_HOPS = 2;
 const BLOCKED_HEADERS = new Set([
   "host", "connection", "content-length", "transfer-encoding",
   "range", "accept-encoding", "upgrade", "proxy-authorization",
@@ -20,8 +21,9 @@ function hostnameOf(item: NormalizedStream): string | null {
   if (!item.stream.url) return null;
   try {
     const url = new URL(item.stream.url);
-    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
-    return url.hostname.toLowerCase();
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? url.hostname.toLowerCase()
+      : null;
   } catch {
     return null;
   }
@@ -43,7 +45,7 @@ function requestHeaders(item: NormalizedStream): Headers {
         headers.set(name, value);
         count += 1;
       } catch {
-        // Ignore invalid upstream headers.
+        // Ignore invalid header names or values.
       }
     }
   }
@@ -53,7 +55,7 @@ function requestHeaders(item: NormalizedStream): Headers {
   return headers;
 }
 
-function result(
+function makeResult(
   outcome: ProbeResult["outcome"],
   host: string,
   extras: Partial<ProbeResult> = {}
@@ -61,76 +63,151 @@ function result(
   return { outcome, host, checkedAt: Date.now(), ...extras };
 }
 
+function isAllowedHttpUrl(value: URL): boolean {
+  return (value.protocol === "http:" || value.protocol === "https:") &&
+    !value.username && !value.password;
+}
+
 async function probeOne(
   item: NormalizedStream,
-  host: string,
+  originalHost: string,
   signal: AbortSignal
 ): Promise<ProbeResult> {
-  if (!item.stream.url || signal.aborted) {
-    return result("UNKNOWN", host, { reason: "Aborted or missing URL" });
+  const originalUrl = item.stream.url;
+  if (!originalUrl || signal.aborted) {
+    return makeResult("UNKNOWN", originalHost, { reason: "Aborted or missing URL" });
   }
 
   const controller = new AbortController();
-  const abortGlobal = () => controller.abort("Global deadline or client abort");
+  const abortGlobal = () => controller.abort("Global request aborted");
   signal.addEventListener("abort", abortGlobal, { once: true });
   const timeout = setTimeout(() => controller.abort("Probe timeout"), PROBE_TIMEOUT_MS);
   const started = Date.now();
   let response: Response | undefined;
 
   try {
-    response = await fetch(item.stream.url, {
-      method: "GET",
-      headers: requestHeaders(item),
-      redirect: "manual",
-      signal: controller.signal
-    });
-
-    const ttfbMs = Date.now() - started;
-    const status = response.status;
-    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-
-    if ([403, 404, 410].includes(status) || status >= 500) {
-      return result("FAIL", host, { status, ttfbMs, reason: `HTTP ${status}` });
-    }
-    if (status >= 300 && status < 400) {
-      return result("UNKNOWN", host, { status, ttfbMs, reason: "Redirect not followed" });
-    }
-    if (contentType.includes("text/html")) {
-      return result("FAIL", host, { status, ttfbMs, reason: "HTML response" });
-    }
-    if (
-      contentType.includes("application/json") ||
-      contentType.includes("text/plain")
-    ) {
-      return result("UNKNOWN", host, { status, ttfbMs, reason: "Inconclusive content type" });
-    }
-    if (status !== 206 && status !== 200) {
-      return result("UNKNOWN", host, { status, ttfbMs, reason: `HTTP ${status}` });
-    }
-    if (!contentType) {
-      return result("UNKNOWN", host, { status, ttfbMs, reason: "Missing Content-Type" });
+    let currentUrl = new URL(originalUrl);
+    if (!isAllowedHttpUrl(currentUrl)) {
+      return makeResult("UNKNOWN", originalHost, { reason: "Unsupported URL scheme" });
     }
 
-    if (!response.body) {
-      return result("UNKNOWN", host, { status, ttfbMs, reason: "Empty response body" });
-    }
+    const headers = requestHeaders(item);
 
-    const reader = response.body.getReader();
-    try {
-      const first = await reader.read();
-      if (first.done || !first.value || first.value.byteLength === 0) {
-        return result("UNKNOWN", host, { status, ttfbMs, reason: "Empty response chunk" });
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+      response = await fetch(currentUrl.toString(), {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: controller.signal
+      });
+
+      const status = response.status;
+      const ttfbMs = Date.now() - started;
+      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+
+      if ([403, 404, 410].includes(status) || status >= 500) {
+        return makeResult("FAIL", originalHost, {
+          status, ttfbMs, reason: `HTTP ${status}`
+        });
       }
-      // The first bounded fetch chunk is sufficient; do not consume the stream.
-    } finally {
-      await reader.cancel().catch(() => {});
+
+      if ([301, 302, 303, 307, 308].includes(status)) {
+        const location = response.headers.get("location");
+        await response.body?.cancel().catch(() => {});
+        response = undefined;
+
+        if (!location || hop === MAX_REDIRECT_HOPS) {
+          return makeResult("UNKNOWN", originalHost, {
+            status, ttfbMs, reason: "Redirect limit or missing Location"
+          });
+        }
+
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(location, currentUrl);
+        } catch {
+          return makeResult("UNKNOWN", originalHost, {
+            status, ttfbMs, reason: "Invalid redirect Location"
+          });
+        }
+
+        if (!isAllowedHttpUrl(nextUrl)) {
+          return makeResult("UNKNOWN", originalHost, {
+            status, ttfbMs, reason: "Redirect to disallowed URL scheme"
+          });
+        }
+
+        if (nextUrl.hostname !== currentUrl.hostname) {
+          headers.delete("authorization");
+          headers.delete("cookie");
+          headers.delete("proxy-authorization");
+        }
+
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (contentType.includes("text/html") || contentType.includes("text/plain")) {
+        return makeResult("FAIL", originalHost, {
+          status, ttfbMs, reason: "Text error response"
+        });
+      }
+
+      if (contentType.includes("application/json")) {
+        return makeResult("UNKNOWN", originalHost, {
+          status, ttfbMs, reason: "JSON response is not a media stream"
+        });
+      }
+
+      if (status !== 206 && status !== 200) {
+        return makeResult("UNKNOWN", originalHost, {
+          status, ttfbMs, reason: `Inconclusive HTTP ${status}`
+        });
+      }
+
+      if (
+        !contentType ||
+        !(contentType.startsWith("video/") ||
+          contentType.startsWith("audio/") ||
+          contentType.includes("application/octet-stream"))
+      ) {
+        return makeResult("UNKNOWN", originalHost, {
+          status, ttfbMs, reason: "Unrecognized media Content-Type"
+        });
+      }
+
+      if (!response.body) {
+        return makeResult("UNKNOWN", originalHost, {
+          status, ttfbMs, reason: "Empty response body"
+        });
+      }
+
+      const reader = response.body.getReader();
+      let hasChunk = false;
+      try {
+        const first = await reader.read();
+        hasChunk = !first.done && Boolean(first.value?.byteLength);
+      } finally {
+        reader.releaseLock();
+      }
+
+      await response.body?.cancel().catch(() => {});
+      response = undefined;
+
+      if (!hasChunk) {
+        return makeResult("UNKNOWN", originalHost, {
+          status, ttfbMs, reason: "Empty first media chunk"
+        });
+      }
+
+      return makeResult("PASS", originalHost, { status, ttfbMs });
     }
 
-    return result("PASS", host, { status, ttfbMs });
+    return makeResult("UNKNOWN", originalHost, { reason: "Redirect limit reached" });
   } catch (error) {
-    return result("UNKNOWN", host, {
+    return makeResult("UNKNOWN", originalHost, {
       reason: controller.signal.aborted
-        ? "Probe timeout or abort"
+        ? "Probe timeout or global abort"
         : error instanceof Error ? error.message : "Probe failed"
     });
   } finally {
@@ -147,29 +224,54 @@ export async function probeStreams(
 ): Promise<Map<number, ProbeResult>> {
   const results = new Map<number, ProbeResult>();
   const candidates: Array<{ item: NormalizedStream; index: number; host: string }> = [];
+  const checkedHosts = new Map<string, boolean>();
   const now = Date.now();
 
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index]!;
-    if (item.probePolicy !== "probe" || item.sourceKind === "p2p" || item.stream.infoHash) {
-      continue;
-    }
+    if (
+      item.probePolicy !== "probe" ||
+      item.sourceKind === "p2p" ||
+      item.stream.infoHash
+    ) continue;
+
     const host = hostnameOf(item);
     if (!host) {
-      results.set(index, result("UNKNOWN", "", { reason: "Invalid HTTP URL" }));
+      results.set(index, makeResult("UNKNOWN", "", { reason: "Invalid HTTP URL" }));
       continue;
     }
+
+    const previousHostState = checkedHosts.get(host);
+    if (previousHostState !== undefined) {
+      results.set(index, previousHostState
+        ? makeResult("FAIL", host, { reason: "Host is in cooldown" })
+        : makeResult("UNKNOWN", host, { reason: "Host already selected for request probe" }));
+      continue;
+    }
+
+    if (checkedHosts.size >= MAX_PROBES_PER_REQUEST) {
+      results.set(index, makeResult("UNKNOWN", host, {
+        reason: "Per-request host health lookup limit reached"
+      }));
+      continue;
+    }
+
     const health = await getHostHealth(env, host);
-    if (health.cooldownUntil > now) {
-      results.set(index, result("FAIL", host, { reason: "Host is in cooldown" }));
+    const cooling = health.cooldownUntil > now;
+    checkedHosts.set(host, cooling);
+    if (cooling) {
+      results.set(index, makeResult("FAIL", host, {
+        reason: "Host is in cooldown"
+      }));
       continue;
     }
+
     candidates.push({ item, index, host });
   }
 
   const selected = candidates.slice(0, MAX_PROBES_PER_REQUEST);
   for (const candidate of candidates.slice(MAX_PROBES_PER_REQUEST)) {
-    results.set(candidate.index, result("UNKNOWN", candidate.host, {
+    results.set(candidate.index, makeResult("UNKNOWN", candidate.host, {
       reason: "Per-request probe limit reached"
     }));
   }
@@ -181,7 +283,7 @@ export async function probeStreams(
       if (globalSignal.aborted) {
         return {
           index: candidate.index,
-          probe: result("UNKNOWN", candidate.host, { reason: "Global abort" })
+          probe: makeResult("UNKNOWN", candidate.host, { reason: "Global abort" })
         };
       }
       const probe = await probeOne(candidate.item, candidate.host, globalSignal);
