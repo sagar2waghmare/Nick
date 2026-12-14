@@ -38,14 +38,17 @@ test("encoded episode ID routes and unsupported types reject", async () => {
   const env: Env = { UPSTREAMS_JSON: JSON.stringify([source()]) };
   const originalFetch = globalThis.fetch;
   let requested = "";
-  globalThis.fetch = async input => {
+  let upstreamUserAgent = "";
+  globalThis.fetch = async (input, init) => {
     requested = String(input);
+    upstreamUserAgent = new Headers(init?.headers).get("User-Agent") ?? "";
     return Response.json({ streams: [{ url: "https://media.example/e.mp4" }] });
   };
   try {
     const ok = await app.fetch(new Request("https://addon.example/stream/series/tt0903747%3A1%3A1.json"), env);
     assert.equal(ok.status, 200);
     assert.match(requested, /tt0903747%3A1%3A1\.json$/i);
+    assert.equal(upstreamUserAgent, "StreamOptimizer/0.1.0");
     const bad = await app.fetch(new Request("https://addon.example/stream/book/123.json"), env);
     assert.equal(bad.status, 400);
   } finally { globalThis.fetch = originalFetch; }
