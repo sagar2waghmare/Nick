@@ -211,7 +211,12 @@ app.get("/stream/:type/:id", async c => {
       )
     }));
 
-    return c.json({ streams }, 200, { "Cache-Control": "no-store" });
+    return c.json({ streams }, 200, {
+      "Cache-Control": "no-store",
+      "X-Debug-Upstream": upstreamResults.map(result =>
+        `${result.source.id}:${result.error ?? `streams=${result.streams.length}`}`
+      ).join(",")
+    });
   } finally {
     clearTimeout(deadline);
     requestSignal.removeEventListener("abort", abortClient);
