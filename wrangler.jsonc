@@ -15,5 +15,11 @@
     "ADDON_VERSION": "0.1.0",
     "EXCLUDE_KEYWORDS": "cam,hdcam,ts,telesync,predvd",
     "UPSTREAMS_JSON": "[{\\\"id\\\":\\\"nuviogdrive\\\",\\\"name\\\":\\\"Nuvio GDrive\\\",\\\"baseUrl\\\":\\\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\\\",\\\"kind\\\":\\\"direct\\\",\\\"probePolicy\\\":\\\"trustedDirect\\\",\\\"enabled\\\":true},{\\\"id\\\":\\\"hdhub\\\",\\\"name\\\":\\\"HdHub\\\",\\\"baseUrl\\\":\\\"https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9/manifest.json\\\",\\\"kind\\\":\\\"direct\\\",\\\"probePolicy\\\":\\\"probe\\\",\\\"enabled\\\":false}]"
-  }
+  },
+  "services": [
+    {
+      "binding": "NUVIO_GDRIVE",
+      "service": "nuviogdrive"
+    }
+  ]
 }
