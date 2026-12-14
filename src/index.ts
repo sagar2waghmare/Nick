@@ -54,7 +54,8 @@ async function fetchUpstream(
   sourceOrder: number,
   type: string,
   id: string,
-  globalSignal: AbortSignal
+  globalSignal: AbortSignal,
+  env: Env
 ): Promise<UpstreamFetchResult> {
   if (globalSignal.aborted) {
     return { source, streams: [], sourceOrder, error: "Global deadline reached" };
@@ -188,7 +189,7 @@ app.get("/stream/:type/:id", async c => {
     const upstreamResults = await runWithConcurrency(
       upstreams,
       MAX_CONCURRENT_FETCHES,
-      (source, index) => fetchUpstream(source, index, type, id, controller.signal)
+      (source, index) => fetchUpstream(source, index, type, id, controller.signal, c.env)
     );
     const normalized = normalizeUpstreamResults(upstreamResults);
     const unique = deduplicateStreams(normalized);
