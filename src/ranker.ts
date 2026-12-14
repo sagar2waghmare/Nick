@@ -17,6 +17,20 @@ function isP2P(item: NormalizedStream): boolean {
   return Boolean(item.stream.infoHash) || item.sourceKind === "p2p";
 }
 
+function isLandingPageHost(item: NormalizedStream): boolean {
+  if (!item.stream.url || isP2P(item)) return false;
+  try {
+    const host = new URL(item.stream.url).hostname.toLowerCase();
+    return /(^|\\.)hubcloud\\./.test(host) ||
+      /(^|\\.)gdflix\\./.test(host) ||
+      /(^|\\.)filepress\\./.test(host) ||
+      /(^|\\.)gdtot\\./.test(host) ||
+      /(^|\\.)vcloud\\./.test(host);
+  } catch {
+    return false;
+  }
+}
+
 function validDirectUrl(item: NormalizedStream): boolean {
   if (!item.stream.url) return false;
   try {
@@ -211,7 +225,7 @@ function getClass(
 ): RankedStream["streamClass"] {
   const cooling = health.cooldownUntil > Date.now() ||
     probe?.reason === "Host is in cooldown";
-  if (cooling || probe?.outcome === "FAIL") return "degraded";
+  if (cooling || probe?.outcome === "FAIL" || isLandingPageHost(item)) return "degraded";
   if (isP2P(item)) return "p2p";
   if (
     item.probePolicy === "trustedDirect" ||
@@ -228,6 +242,7 @@ function makeBadge(
   const resolution = resolutionOf(item);
   const suffix = resolution === "unknown" ? "" : ` • ${resolution}`;
 
+  if (isLandingPageHost(item)) return `[Web Page${suffix}]`;
   if (health.cooldownUntil > Date.now() ||
       probe?.reason === "Host is in cooldown") return "[Cooldown]";
   if (isP2P(item)) {
@@ -296,9 +311,13 @@ export async function scoreStreams(
       }
     }
 
-    const score = isP2P(item)
+    let score = isP2P(item)
       ? p2pScore(item)
       : directScore(item, probe, health);
+    if (isLandingPageHost(item)) score -= 70;
+    const notWebReady = item.stream.behaviorHints?.notWebReady === true;
+    const probeStatus = probe?.outcome === "PASS" || item.stream.probeStatus === "PASS";
+    if (!isP2P(item) && notWebReady && !probeStatus) score -= 35;
 
     return {
       item,
