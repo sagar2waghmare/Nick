@@ -3,6 +3,7 @@ import { cors } from "hono/cors";
 import { runWithConcurrency } from "./concurrency";
 import { deduplicateStreams } from "./dedupe";
 import { probeStreams } from "./prober";
+import { scoreStreams } from "./ranker";
 import { extractStreams, getUpstreams, normalizeUpstreamResults } from "./normalizer";
 import {
   GLOBAL_DEADLINE_MS,
@@ -10,9 +11,6 @@ import {
   UPSTREAM_TIMEOUT_MS,
   type AddonManifest,
   type Env,
-  type NormalizedStream,
-  type ProbeResult,
-  type StreamObject,
   type UpstreamConfig,
   type UpstreamFetchResult
 } from "./types";
@@ -23,15 +21,17 @@ app.use("*", cors({ origin: "*", allowMethods: ["GET", "OPTIONS"] }));
 function addonName(env: Env): string {
   return env.ADDON_NAME?.trim() || "Stream Optimizer";
 }
+
 function addonVersion(env: Env): string {
   return env.ADDON_VERSION?.trim() || "0.1.0";
 }
+
 function manifest(env: Env): AddonManifest {
   return {
     id: "org.streamoptimizer.addon",
     version: addonVersion(env),
     name: addonName(env),
-    description: "Aggregates and deduplicates compatible stream sources.",
+    description: "Aggregates and ranks compatible stream sources.",
     resources: ["stream"],
     types: ["movie", "series", "anime", "tv"],
     catalogs: [],
@@ -42,8 +42,10 @@ function manifest(env: Env): AddonManifest {
 function upstreamUrl(source: UpstreamConfig, type: string, id: string): string {
   const url = new URL(source.baseUrl);
   url.hash = "";
-  url.pathname = url.pathname.replace(/\/manifest\.json$/i, "").replace(/\/+$/, "");
-  url.pathname += `/stream/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`;
+  const basePath = url.pathname
+    .replace(/\/manifest\.json$/i, "")
+    .replace(/\/+$/, "");
+  url.pathname = `${basePath}/stream/${encodeURIComponent(type)}/${encodeURIComponent(id)}.json`;
   return url.toString();
 }
 
@@ -61,7 +63,10 @@ async function fetchUpstream(
   const controller = new AbortController();
   const abortGlobal = () => controller.abort("Global request aborted");
   globalSignal.addEventListener("abort", abortGlobal, { once: true });
-  const timeout = setTimeout(() => controller.abort("Upstream timeout"), UPSTREAM_TIMEOUT_MS);
+  const timeout = setTimeout(
+    () => controller.abort("Upstream timeout"),
+    UPSTREAM_TIMEOUT_MS
+  );
 
   try {
     const response = await fetch(upstreamUrl(source, type, id), {
@@ -74,7 +79,9 @@ async function fetchUpstream(
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       return {
-        source, streams: [], sourceOrder,
+        source,
+        streams: [],
+        sourceOrder,
         error: `Upstream returned HTTP ${response.status}`
       };
     }
@@ -83,9 +90,10 @@ async function fetchUpstream(
     try {
       payload = await response.json();
     } catch {
-      // The body is locked by response.json(); do not cancel it again.
+      // response.json() locks the body; do not cancel it again.
       return { source, streams: [], sourceOrder, error: "Invalid upstream JSON" };
     }
+
     return { source, streams: extractStreams(payload), sourceOrder };
   } catch (error) {
     return {
@@ -100,43 +108,16 @@ async function fetchUpstream(
   }
 }
 
-function probeRank(
-  item: NormalizedStream,
-  probe: ProbeResult | undefined
-): number {
-  if (item.probePolicy === "trustedDirect" && !item.stream.infoHash) return 0;
-  if (probe?.outcome === "PASS") return 1;
-  if (item.stream.infoHash || item.sourceKind === "p2p") return 3;
-  if (probe?.reason === "Host is in cooldown" || probe?.outcome === "FAIL") return 4;
-  return 2;
-}
-
-function badge(item: NormalizedStream, probe?: ProbeResult): string {
-  if (item.stream.infoHash || item.sourceKind === "p2p") return "[P2P]";
-  if (item.probePolicy === "trustedDirect") return "[⚡ Trusted]";
-  if (item.probePolicy === "skip") return "[Probe Skipped]";
-  if (probe?.reason === "Host is in cooldown") return "[Cooldown]";
-  if (probe?.outcome === "PASS") {
-    const time = typeof probe.ttfbMs === "number" ? ` • ${Math.round(probe.ttfbMs)}ms` : "";
-    return `[${probe.status ?? "HTTP"}${time}]`;
-  }
-  if (probe?.outcome === "FAIL") return `[HTTP ${probe.status ?? "FAIL"}]`;
-  return "[Probe Skipped]";
-}
-
-function addBadge(item: NormalizedStream, probe?: ProbeResult): StreamObject {
-  const current = typeof item.stream.name === "string" ? item.stream.name.trim() : "";
-  return {
-    ...item.stream,
-    name: `${badge(item, probe)} ${current || item.sourceName}`
-  };
+function addBadge(name: unknown, fallback: string, badge: string): string {
+  const original = typeof name === "string" ? name.trim() : "";
+  return `${badge} ${original || fallback}`;
 }
 
 app.get("/", c => c.json({
   name: addonName(c.env),
   version: addonVersion(c.env),
   status: "ok",
-  phase: 3,
+  phase: 4,
   endpoints: { manifest: "/manifest.json", stream: "/stream/:type/:id" }
 }));
 
@@ -191,19 +172,13 @@ app.get("/stream/:type/:id", async c => {
     const normalized = normalizeUpstreamResults(upstreamResults);
     const unique = deduplicateStreams(normalized);
     const probes = await probeStreams(unique, c.env, controller.signal);
+    const ranked = await scoreStreams(unique, probes, c.env);
 
-    const ordered = unique.map((item, index) => ({
-      item,
-      probe: probes.get(index),
-      index
-    })).sort((a, b) =>
-      probeRank(a.item, a.probe) - probeRank(b.item, b.probe) ||
-      a.item.sourceOrder - b.item.sourceOrder ||
-      a.item.streamOrder - b.item.streamOrder ||
-      a.index - b.index
-    );
+    const streams = ranked.map(entry => ({
+      ...entry.item.stream,
+      name: addBadge(entry.item.stream.name, entry.item.sourceName, entry.badge)
+    }));
 
-    const streams = ordered.map(entry => addBadge(entry.item, entry.probe));
     return c.json({ streams }, 200, { "Cache-Control": "no-store" });
   } finally {
     clearTimeout(deadline);

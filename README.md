@@ -1,6 +1,6 @@
 # Stream Optimizer Add-on
 
-A TypeScript + Hono Stremio/Nuvio stream aggregator for Cloudflare Workers. It fans out to configured add-ons, preserves original stream URLs and playback headers, deduplicates results, and performs a small number of bounded direct-HTTP health probes. It does not proxy video bytes.
+A TypeScript + Hono Stremio/Nuvio stream aggregator for Cloudflare Workers. It fans out to configured add-ons, preserves original stream URLs and playback headers, deduplicates results, performs bounded direct-HTTP health probes, and ranks eligible direct and P2P results. It never proxies or relays video bytes.
 
 ## Requirements
 
@@ -42,11 +42,21 @@ curl -i http://localhost:8787/stream/movie/tt1254207.json
 
 Edit `UPSTREAMS_JSON` in `wrangler.jsonc`. Each source has an `id`, `name`, `baseUrl`, `kind`, `probePolicy`, and `enabled` field.
 
-- `trustedDirect`: verified direct streams; skips probing.
-- `probe`: direct HTTP streams eligible for bounded Range checks.
+- `trustedDirect`: verified direct streams; skips probing and receives a trusted diagnostic.
+- `probe`: direct HTTP streams eligible for bounded Range checks (maximum three unique hosts per request).
 - `skip`: sources that must not be HTTP-probed, including P2P or expiring/IP-bound links.
 
 Use actual upstream manifest URLs and assign the policy appropriate to the source. The default configuration includes Nuvio GDrive only.
+
+Optional `EXCLUDE_KEYWORDS` is a comma-separated list of terms to exclude from stream names and metadata, for example `cam,ts,hdcam,telesync`.
+
+## Ranking (Phase 4)
+
+The eligibility stage rejects malformed stream locators, confirmed failed probes, and configured excluded keywords. Unknown probe outcomes and streams without optional size, bitrate, or seeder metadata remain eligible.
+
+Eligible direct HTTP streams are scored on host reliability, probe status/TTFB, media fit, and URL/header readiness. P2P streams are scored on seeder availability, resolution/codec fit, and metadata completeness. Results are merged deterministically: trusted or probe-passing direct streams, unknown direct streams, P2P streams, then cooldown/degraded fallbacks. Badges report observed facts only; they do not promise playback speed or buffering performance.
+
+The health store uses per-host KV records, a 15-minute cooldown after three consecutive failures, and a ten-minute write throttle with cooldown-transition exceptions.
 
 ## Deploy
 
@@ -57,4 +67,4 @@ npm run typecheck
 npm run deploy
 ```
 
-The Worker returns original upstream stream URLs. It never relays media content. Phase 4 scoring is intentionally not included.
+The Worker returns original upstream stream URLs and playback headers. It never relays media content. Phase 5 is not implemented.
