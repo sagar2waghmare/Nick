@@ -17,6 +17,7 @@ export interface Env {
   UPSTREAMS_JSON?: string;
   EXCLUDE_KEYWORDS?: string;
   HOST_HEALTH?: KVNamespace;
+  NUVIO_GDRIVE?: Fetcher;
 }
 
 export interface ProxyHeaders {
