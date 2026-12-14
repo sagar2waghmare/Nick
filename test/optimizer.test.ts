@@ -162,7 +162,7 @@ test("verified 1080p direct stream outranks 2160p HubCloud landing page", async 
     streamOrder: 1,
     stream: { url: "https://hubcloud.mov/drive/abc123", name: "4K 2160p", behaviorHints: { notWebReady: true } }
   });
-  const probes = new Map([[0, { outcome: "PASS", host: "media.example", status: 206, checkedAt: Date.now() } as const]);
+  const probes = new Map([[0, { outcome: "PASS", host: "media.example", status: 206, checkedAt: Date.now() } as const]]);
   const ranked = await scoreStreams([landing, direct], probes, env);
   assert.equal(ranked[0]!.item, direct);
   assert.equal(ranked[1]!.item, landing);
