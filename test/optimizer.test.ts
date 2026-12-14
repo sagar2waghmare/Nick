@@ -151,6 +151,25 @@ test("ranker applies exclusions, 100-point bounds, class order and fallback cand
   assert.equal(fallback.length, 1);
 });
 
+test("verified 1080p direct stream outranks 2160p HubCloud landing page", async () => {
+  const env: Env = {};
+  const direct = item("https://media.example/video.mp4", {
+    probePolicy: "probe",
+    stream: { url: "https://media.example/video.mp4", name: "Verified 1080p", behaviorHints: { notWebReady: false } }
+  });
+  const landing = item("https://hubcloud.mov/drive/abc123", {
+    probePolicy: "skip",
+    streamOrder: 1,
+    stream: { url: "https://hubcloud.mov/drive/abc123", name: "4K 2160p", behaviorHints: { notWebReady: true } }
+  });
+  const probes = new Map([[0, { outcome: "PASS", host: "media.example", status: 206, checkedAt: Date.now() } as const]);
+  const ranked = await scoreStreams([landing, direct], probes, env);
+  assert.equal(ranked[0]!.item, direct);
+  assert.equal(ranked[1]!.item, landing);
+  assert.equal(ranked[1]!.badge, "[Web Page • 2160p]");
+  assert.equal(ranked[1]!.streamClass, "degraded");
+});
+
 test("root diagnostic exposes adapter policy and safe KV/config status only", async () => {
   const env: Env = { UPSTREAMS_JSON: JSON.stringify([source({ id: "safe-id", probePolicy: "probe" })]), EXCLUDE_KEYWORDS: "cam, sample" };
   const response = await app.fetch(new Request("https://addon.example/"), env);
