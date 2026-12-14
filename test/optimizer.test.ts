@@ -48,7 +48,7 @@ test("encoded episode ID routes and unsupported types reject", async () => {
     const ok = await app.fetch(new Request("https://addon.example/stream/series/tt0903747%3A1%3A1.json"), env);
     assert.equal(ok.status, 200);
     assert.match(requested, /tt0903747%3A1%3A1\.json$/i);
-    assert.equal(upstreamUserAgent, "StreamOptimizer/0.1.0");
+    assert.equal(upstreamUserAgent, "Mozilla/5.0");
     const bad = await app.fetch(new Request("https://addon.example/stream/book/123.json"), env);
     assert.equal(bad.status, 400);
   } finally { globalThis.fetch = originalFetch; }
