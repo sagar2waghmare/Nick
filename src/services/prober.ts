@@ -65,21 +65,24 @@ function qualityOf(item: NormalizedStream): "2160p" | "1080p" | "720p" | "other"
   return /\b(?:4k|uhd)\b/i.test(text) ? "2160p" : "other";
 }
 
-function selectProbeCandidates<T extends { item: NormalizedStream }>(candidates: T[], limit: number): T[] {
-  const selected: T[] = [];
-  const selectedSet = new Set<T>();
-  const tiers = ["2160p", "1080p", "720p"] as const;
-  // Reserve one slot for each available tier before filling the remaining budget.
-  for (const tier of tiers) {
-    const candidate = candidates.find(x => qualityOf(x.item) === tier && x.item.sourceKind === "direct");
-    if (candidate && selected.length < limit) { selected.push(candidate); selectedSet.add(candidate); }
+export function selectProbeCandidates<T extends { item: NormalizedStream }>(candidates: T[], limit: number): T[] {
+  const tiers = ["2160p", "1080p", "720p", "other"] as const;
+  const providers = new Map<string, T[]>();
+  for (const candidate of candidates) {
+    const queue = providers.get(candidate.item.sourceId) ?? [];
+    queue.push(candidate);
+    providers.set(candidate.item.sourceId, queue);
   }
-  // Round-robin remaining candidates by tier so dense 4K results cannot starve HD tiers.
-  const queues = tiers.map(tier => candidates.filter(x => qualityOf(x.item) === tier && !selectedSet.has(x)));
-  const other = candidates.filter(x => qualityOf(x.item) === "other" && !selectedSet.has(x));
-  while (selected.length < limit) {
+  // Preserve provider/source order, but sort each provider's own queue by quality.
+  // Taking one from every provider before a second pass prevents a large first
+  // provider from consuming the entire shared probe budget.
+  const queues = [...providers.values()].map(queue => queue.sort((a, b) =>
+    tiers.indexOf(qualityOf(a.item)) - tiers.indexOf(qualityOf(b.item)) ||
+    a.item.streamOrder - b.item.streamOrder));
+  const selected: T[] = [];
+  while (selected.length < Math.max(0, limit)) {
     let added = false;
-    for (const queue of [...queues, other]) {
+    for (const queue of queues) {
       const next = queue.shift();
       if (next) { selected.push(next); added = true; if (selected.length >= limit) break; }
     }

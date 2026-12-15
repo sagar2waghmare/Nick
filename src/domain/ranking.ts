@@ -219,6 +219,17 @@ function compareRanked(a: RankedStream, b: RankedStream): number {
   return order[a.streamClass] - order[b.streamClass] || b.score - a.score ||
     a.item.sourceOrder - b.item.sourceOrder || a.item.streamOrder - b.item.streamOrder || a.originalIndex - b.originalIndex;
 }
+function compareRankedWithLanguage(a: RankedStream, b: RankedStream, language: string): number {
+  const classOrder: Record<RankedStream["streamClass"], number> = {
+    "direct-primary": 0, "direct-unknown": 1, p2p: 2, degraded: 3, "p2p-weak": 4
+  };
+  const tierOrder: Record<string, number> = { "2160p": 0, "1080p": 1, "720p": 2, "480p": 3, other: 4 };
+  const tier = tierOrder[qualityBucket(a.item)] - tierOrder[qualityBucket(b.item)];
+  const preferred = Number(hasPreferredLanguage(b.item, language)) - Number(hasPreferredLanguage(a.item, language));
+  return classOrder[a.streamClass] - classOrder[b.streamClass] || tier || preferred ||
+    b.score - a.score || a.item.sourceOrder - b.item.sourceOrder ||
+    a.item.streamOrder - b.item.streamOrder || a.originalIndex - b.originalIndex;
+}
 
 export function filterEligibleStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): NormalizedStream[] {
   const base = items.filter((item, index) => {
@@ -230,17 +241,13 @@ export function filterEligibleStreams(items: NormalizedStream[], probes: Map<num
     if (/\[web page\]/i.test(textOf(item)) || isLandingPageHost(item)) return false;
     return true;
   });
-  // The configured language is preferred within each tier; unset keeps Hindi as the default.
-  const preferredLanguage = (env.LANGUAGE_FILTER ?? "hindi").trim().toLowerCase();
-  const preferred = !preferredLanguage || ["off", "none", "false"].includes(preferredLanguage) ? base : base.filter(item => {
-    const tier = qualityBucket(item);
-    return hasPreferredLanguage(item, preferredLanguage) || !base.some(other => qualityBucket(other) === tier && hasPreferredLanguage(other, preferredLanguage));
-  });
-  const p2p = preferred.filter(isP2P);
+  // Language is a ranking preference, never an eligibility filter. This keeps
+  // non-Hindi alternatives available as fallbacks in every quality tier.
+  const p2p = base.filter(isP2P);
   const min = Math.max(1, Math.floor(Number(env.MIN_SEEDERS ?? "5") || 5));
   const qualifying = p2p.filter(x => (seedersOf(x) ?? -1) >= min);
   const floor = qualifying.length ? min : 1;
-  return preferred.filter(x => !isP2P(x) || (seedersOf(x) ?? -1) >= floor);
+  return base.filter(x => !isP2P(x) || (seedersOf(x) ?? -1) >= floor);
 }
 export async function scoreStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): Promise<RankedStream[]> {
   const eligible = filterEligibleStreams(items, probes, env);
@@ -279,7 +286,10 @@ export async function scoreStreams(items: NormalizedStream[], probes: Map<number
     const score = isP2P(item) ? p2pScore(item, env) : directScore(item, probe, host, provider, env);
     return { item, probe, score: Math.round(score * 10) / 10, streamClass,
       badge: badgeOf(item, probe), originalIndex } satisfies RankedStream;
-  }).sort(compareRanked);
+  });
+  const preferredLanguage = (env.LANGUAGE_FILTER ?? "hindi").trim().toLowerCase();
+  const languagePreference = ["off", "none", "false"].includes(preferredLanguage) ? "" : preferredLanguage;
+  ranked.sort((a, b) => compareRankedWithLanguage(a, b, languagePreference));
 
   // Edge-proxy penalty is applied only when an unproxied Direct is at least as fast.
   for (const candidate of ranked) {
@@ -292,7 +302,7 @@ export async function scoreStreams(items: NormalizedStream[], probes: Map<number
       (other.probe?.effectiveMbps ?? other.probe?.sustainedSpeedMbps ?? other.probe?.speedMbps ?? 0) >= speed * 0.95);
     if (hasEqualDirect) candidate.score = Math.max(0, Math.round((candidate.score - 3) * 10) / 10);
   }
-  ranked.sort(compareRanked);
+  ranked.sort((a, b) => compareRankedWithLanguage(a, b, languagePreference));
 
   const configuredPerBucket = Number(env.MAX_PER_PROVIDER_QUALITY ?? "1");
   const perBucket = Number.isFinite(configuredPerBucket) ? Math.max(1, Math.min(6, Math.floor(configuredPerBucket))) : 1;
@@ -304,7 +314,7 @@ export async function scoreStreams(items: NormalizedStream[], probes: Map<number
     const count = counts.get(key) ?? 0;
     if (count < perBucket) { selected.set(`${key}|${count}`, candidate); counts.set(key, count + 1); }
   }
-  const output = [...selected.values()].sort(compareRanked);
+  const output = [...selected.values()].sort((a, b) => compareRankedWithLanguage(a, b, languagePreference));
   for (const primary of output) {
     if (isP2P(primary.item)) continue;
     const key = releaseFingerprint(primary);

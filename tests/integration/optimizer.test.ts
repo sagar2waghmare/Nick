@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import app from "../../src/http/app.ts";
 import { canonicalizeMediaUrl, deduplicateRankedStreams, deduplicateStreams } from "../../src/domain/deduplication.ts";
 import { extractStreams, getUpstreams, normalizeUpstreamResults } from "../../src/domain/normalization.ts";
-import { probeCacheKeyForUrl, probeStreams } from "../../src/services/prober.ts";
+import { probeCacheKeyForUrl, probeStreams, selectProbeCandidates } from "../../src/services/prober.ts";
 import { scoreStreams, filterEligibleStreams, qualityBucket, bufferAssessment } from "../../src/domain/ranking.ts";
 import { formatRankedStream, starRating, starString } from "../../src/domain/presentation.ts";
 import { createMirrorPlayUrl, resolveMirrorPlay, clearMirrorSetsForTests } from "../../src/services/mirrorFailover.ts";
@@ -134,7 +134,7 @@ test("health endpoint responds with no-store and CORS headers", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.1", hosts: [], providers: [] });
+  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.2", hosts: [], providers: [] });
 });
 
 test("encoded episode ID routes and unsupported types reject", async () => {
@@ -273,6 +273,26 @@ test("HDHub 1080p candidate pipeline keeps every verified mirror and drops only 
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("direct media probes forward normalized behaviorHints proxy request headers", async () => {
+  const originalFetch = globalThis.fetch;
+  let captured: Headers | undefined;
+  globalThis.fetch = async (_input, init) => {
+    captured = new Headers(init?.headers);
+    return new Response(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), { status: 206, headers: { "content-type": "application/octet-stream" } });
+  };
+  try {
+    const candidate = item("https://media.example/protected.mkv", {
+      sourceId: "pengu", sourceKind: "direct", probePolicy: "probe",
+      stream: { url: "https://media.example/protected.mkv", name: "Hindi 1080p WEB-DL",
+        behaviorHints: { notWebReady: true, proxyHeaders: { request: { Referer: "https://adapter.example/", "X-Playback-Session": "test-session" } } } }
+    });
+    const result = await probeStreams([candidate], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.outcome, "PASS");
+    assert.equal(captured?.get("referer"), "https://adapter.example/");
+    assert.equal(captured?.get("x-playback-session"), "test-session");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("probe cache avoids repeat fetches and records a bounded transfer estimate", async () => {
   const mock = kvMock();
   const env = { RESOLVE_CACHE: mock.kv } as unknown as Env;
@@ -312,25 +332,18 @@ test("probe checks distinct media URLs even when several tiers share one CDN hos
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("per-tier probe reservation prevents 4K candidates starving 1080p and 720p", async () => {
-  const originalFetch = globalThis.fetch;
-  const seen: string[] = [];
-  globalThis.fetch = async input => {
-    seen.push(String(input));
-    return new Response(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), { status: 206, headers: { "content-type": "application/octet-stream" } });
-  };
-  try {
-    const values = [
-      ...Array.from({ length: 8 }, (_, i) => item(`https://cdn.example/4k-${i}.mkv`, { sourceId: "hdhub", probePolicy: "trustedDirect", streamOrder: i, stream: { url: `https://cdn.example/4k-${i}.mkv`, name: `Hindi 2160p WEB-DL ${i}` } })),
-      ...Array.from({ length: 2 }, (_, i) => item(`https://cdn.example/1080-${i}.mkv`, { sourceId: "hdhub", probePolicy: "trustedDirect", streamOrder: 8+i, stream: { url: `https://cdn.example/1080-${i}.mkv`, name: `Hindi 1080p WEB-DL ${i}` } })),
-      ...Array.from({ length: 2 }, (_, i) => item(`https://cdn.example/720-${i}.mkv`, { sourceId: "hdhub", probePolicy: "trustedDirect", streamOrder: 10+i, stream: { url: `https://cdn.example/720-${i}.mkv`, name: `Hindi 720p WEB-DL ${i}` } }))
-    ];
-    const result = await probeStreams(values, {}, new AbortController().signal);
-    assert.equal(result.size, 12);
-    assert.ok(seen.some(url => url.includes("1080-")), "at least one 1080p stream must be probed");
-    assert.ok(seen.some(url => url.includes("720-")), "at least one 720p stream must be probed");
-    assert.equal(seen.length, 6);
-  } finally { globalThis.fetch = originalFetch; }
+test("six probe slots are allocated fairly across eligible direct providers", () => {
+  const candidates = [
+    ...Array.from({ length: 8 }, (_, i) => ({ item: item(`https://h.example/${i}.mkv`, { sourceId: "hdhub", sourceKind: "direct", streamOrder: i, stream: { url: `https://h.example/${i}.mkv`, name: `Hindi 2160p WEB-DL ${i}` } }) })),
+    ...Array.from({ length: 2 }, (_, i) => ({ item: item(`https://t.example/${i}.mkv`, { sourceId: "torrentio-direct", sourceKind: "direct", streamOrder: i, stream: { url: `https://t.example/${i}.mkv`, name: `Hindi 1080p WEB-DL ${i}` } }) })),
+    ...Array.from({ length: 2 }, (_, i) => ({ item: item(`https://p.example/${i}.mkv`, { sourceId: "pengu", sourceKind: "direct", streamOrder: i, stream: { url: `https://p.example/${i}.mkv`, name: `Hindi 1080p WEB-DL ${i}` } }) })),
+    ...Array.from({ length: 2 }, (_, i) => ({ item: item(`https://d.example/${i}.mkv`, { sourceId: "torrentsdb", sourceKind: "direct", streamOrder: i, stream: { url: `https://d.example/${i}.mkv`, name: `Hindi 720p WEB-DL ${i}` } }) }))
+  ];
+  const selected = selectProbeCandidates(candidates, 6);
+  assert.equal(selected.length, 6);
+  assert.deepEqual(selected.slice(0, 4).map(x => x.item.sourceId), ["hdhub", "torrentio-direct", "pengu", "torrentsdb"]);
+  assert.equal(selected.filter(x => x.item.sourceId === "pengu").length, 1);
+  assert.equal(selected.filter(x => x.item.sourceId === "hdhub").length, 2);
 });
 
 test("probe releases reader lock, cancels body, limits redirects to two and preserves source URL", async () => {
@@ -756,7 +769,7 @@ test("reserves probe headroom after a longer per-provider upstream fetch", async
 
 
 
-test("Hindi-only filter excludes Russian, Italian and generic multi-audio but accepts Hindi indicators", () => {
+test("soft Hindi preference retains Russian, Italian and generic multi-audio alternatives", async () => {
   const entries = [
     item("https://m.example/ru", { stream: { url: "https://m.example/ru", name: "1080p Russian Dub" } }),
     item("https://m.example/it", { stream: { url: "https://m.example/it", title: "Italian Audio 1080p" } }),
@@ -771,10 +784,9 @@ test("Hindi-only filter excludes Russian, Italian and generic multi-audio but ac
     item("https://m.example/dts", { stream: { url: "https://m.example/dts", name: "Hindi DTS 1080p" } })
   ];
   const filtered = filterEligibleStreams(entries, new Map(), { LANGUAGE_FILTER: "hindi" });
-  assert.deepEqual(filtered.map(x => x.stream.url), [
-    "https://m.example/hi", "https://m.example/hin", "https://m.example/flag", "https://m.example/hindi-file",
-    "https://m.example/hi-tag", "https://m.example/multi-flag", "https://m.example/multi-hindi", "https://m.example/dts"
-  ]);
+  assert.equal(filtered.length, entries.length, "soft Hindi preference must retain other language alternatives");
+  const ranked = await scoreStreams(entries, new Map(), { LANGUAGE_FILTER: "hindi", MAX_PER_PROVIDER_QUALITY: "6" });
+  assert.ok(["https://m.example/hi", "https://m.example/hin", "https://m.example/flag"].includes(ranked[0]!.item.stream.url!), "Hindi candidate should rank ahead of non-Hindi candidates in the same tier");
 });
 
 test("best stream selection keeps one per provider-quality, prefers speed and seeders, and drops zero-seeder torrents", async () => {
@@ -813,7 +825,9 @@ test("MAX_PER_PROVIDER_QUALITY and LANGUAGE_FILTER control provider-tier caps an
     item("https://audio.example/hi.mkv", { stream: { url: "https://audio.example/hi.mkv", name: "Hindi 1080p WEB-DL" } }),
     item("https://audio.example/en.mkv", { stream: { url: "https://audio.example/en.mkv", name: "English 1080p WEB-DL" } })
   ];
-  assert.deepEqual(filterEligibleStreams(audio, new Map(), { LANGUAGE_FILTER: "english" }).map(x => x.stream.url), ["https://audio.example/en.mkv"]);
+  assert.equal(filterEligibleStreams(audio, new Map(), { LANGUAGE_FILTER: "english" }).length, 2);
+  const audioRanked = await scoreStreams(audio, new Map(), { LANGUAGE_FILTER: "english", MAX_PER_PROVIDER_QUALITY: "2" });
+  assert.equal(audioRanked[0]!.item.stream.url, "https://audio.example/en.mkv");
 });
 
 test("GLOBAL_BEST_ONLY true returns exactly the single top-ranked stream", async () => {
@@ -964,13 +978,16 @@ test("canonical URL and infoHash dedupe ignore query ordering, fragments, and fi
   assert.equal(deduplicateStreams(values).length, 2);
 });
 
-test("Hindi explicit Dual Audio EN + HI accepted; English-only and unconfirmed Multi-Audio rejected", () => {
+test("soft Hindi preference retains English-only and generic multi-audio alternatives", () => {
   const values = [
     item("https://m.example/dual", { stream: { url: "https://m.example/dual", name: "Dual Audio English + HI 1080p" } }),
     item("https://m.example/en", { stream: { url: "https://m.example/en", name: "English 1080p" } }),
     item("https://m.example/multi", { stream: { url: "https://m.example/multi", name: "Multi-Audio 1080p" } })
   ];
-  assert.deepEqual(filterEligibleStreams(values, new Map(), { LANGUAGE_FILTER: "hindi" }).map(x => x.stream.url), ["https://m.example/dual"]);
+  assert.equal(filterEligibleStreams(values, new Map(), { LANGUAGE_FILTER: "hindi" }).length, 3);
+  return scoreStreams(values, new Map(), { LANGUAGE_FILTER: "hindi", MAX_PER_PROVIDER_QUALITY: "3" }).then(ranked => {
+    assert.equal(ranked[0]!.item.stream.url, "https://m.example/dual");
+  });
 });
 
 test("parallel upstream fanout keeps fast source when another times out", async () => {
@@ -992,7 +1009,7 @@ test("parallel upstream fanout keeps fast source when another times out", async 
 });
 
 
-test("Clayface Hindi + English dual/multi audio stays eligible; English-only releases do not", () => {
+test("Clayface soft Hindi preference retains English-only and other-language backups", () => {
   const entries = [
     item("", { sourceId: "torrentio", sourceKind: "p2p", stream: { infoHash: "a".repeat(40), title: "Clayface.2026.2160p.MULTi.HINDI.DDP5.1.ENGLISH.DDP5.1", name: "Multi Audio / HI · EN", seeders: 363 } }),
     item("", { sourceId: "torrentio", sourceKind: "p2p", stream: { infoHash: "b".repeat(40), title: "Clayface.2026.1080p.AMZN.WEB-DL.DUAL", name: "Dual Audio / 🇬🇧 / 🇮🇳", seeders: 33 } }),
@@ -1000,7 +1017,7 @@ test("Clayface Hindi + English dual/multi audio stays eligible; English-only rel
     item("", { sourceId: "torrentio", sourceKind: "p2p", stream: { infoHash: "d".repeat(40), title: "Clayface.2026.2160p.MULTi", name: "Multi Audio / 🇬🇧 / 🇵🇱", seeders: 500 } })
   ];
   const eligible = filterEligibleStreams(entries, new Map(), { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5" });
-  assert.deepEqual(eligible.map(x => x.stream.infoHash), ["a".repeat(40), "b".repeat(40)]);
+  assert.deepEqual(eligible.map(x => x.stream.infoHash), ["a".repeat(40), "b".repeat(40), "c".repeat(40), "d".repeat(40)]);
 });
 
 test("Khiladi (1992) native Hindi release with India indicator survives without a Hindi filename token", async () => {
@@ -1110,14 +1127,16 @@ test("strict blacklist rejects HDRip spelling variants and low-grade rip familie
   assert.equal(filterEligibleStreams(values, new Map(), { LANGUAGE_FILTER: "off" }).length, 0);
 });
 
-test("Hindi is preferred per tier but English fills tiers with no Hindi candidate", () => {
+test("Hindi is preferred per tier while non-Hindi streams remain available", async () => {
   const values = [
     item("https://a.example/hi4k.mkv", { sourceId: "hdhub", stream: { url: "https://a.example/hi4k.mkv", name: "Hindi 2160p WEB-DL" } }),
     item("https://a.example/en4k.mkv", { sourceId: "hdhub", stream: { url: "https://a.example/en4k.mkv", name: "English 2160p WEB-DL" } }),
     item("https://a.example/en1080.mkv", { sourceId: "hdhub", stream: { url: "https://a.example/en1080.mkv", name: "English 1080p WEB-DL" } })
   ];
   const eligible = filterEligibleStreams(values, new Map(), { LANGUAGE_FILTER: "hindi" });
-  assert.deepEqual(eligible.map(x => x.stream.url), ["https://a.example/hi4k.mkv", "https://a.example/en1080.mkv"]);
+  assert.deepEqual(eligible.map(x => x.stream.url), ["https://a.example/hi4k.mkv", "https://a.example/en4k.mkv", "https://a.example/en1080.mkv"]);
+  const ranked = await scoreStreams(values, new Map(), { LANGUAGE_FILTER: "hindi", MAX_PER_PROVIDER_QUALITY: "3" });
+  assert.deepEqual(ranked.slice(0, 2).map(x => x.item.stream.url), ["https://a.example/hi4k.mkv", "https://a.example/en4k.mkv"]);
 });
 
 test("India flag is not enough to relabel an explicitly Tamil-only release as Hindi", () => {
