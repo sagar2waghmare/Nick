@@ -1,5 +1,3 @@
-export const MAX_CONCURRENT_FETCHES = 4;
-
 export async function runWithConcurrency<T, R>(
   items: readonly T[],
   concurrency: number,

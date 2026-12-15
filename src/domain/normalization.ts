@@ -1,14 +1,14 @@
 import {
   DEFAULT_UPSTREAMS,
   type BehaviorHints,
-  type Env,
   type NormalizedStream,
   type ProbePolicy,
   type SourceKind,
   type StreamObject,
   type UpstreamConfig,
   type UpstreamFetchResult
-} from "./types";
+} from "./types.ts";
+import type { Env } from "../config/env.ts";
 
 const POLICIES = new Set<ProbePolicy>(["trustedDirect", "probe", "skip"]);
 const KINDS = new Set<SourceKind>(["direct", "p2p", "auto"]);
@@ -54,7 +54,7 @@ function parseSource(value: unknown): UpstreamConfig | null {
 }
 
 export function getUpstreams(env: Env): UpstreamConfig[] {
-  if (!env.UPSTREAMS_JSON) return DEFAULT_UPSTREAMS.filter(x => x.enabled);
+  if (!env.UPSTREAMS_JSON) return [];
   try {
     const parsed: unknown = JSON.parse(env.UPSTREAMS_JSON);
     if (!Array.isArray(parsed)) return [];
@@ -72,6 +72,28 @@ export function getUpstreams(env: Env): UpstreamConfig[] {
   } catch {
     return [];
   }
+}
+
+
+function isTrustedHdHubDirectUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    const host = parsed.hostname.toLowerCase();
+    if (/(^|\.)pixeldrain\.(?:com|dev|net)$/.test(host) &&
+        /^\/api\/file\/[a-zA-Z0-9_-]+\/?$/.test(parsed.pathname)) return true;
+    const trustedR2Object = /(^|\.)r2\.cloudflarestorage\.com$/.test(host) &&
+      /^\/(?:hub|hax)\//i.test(parsed.pathname) &&
+      (parsed.searchParams.has("X-Amz-Signature") || parsed.searchParams.has("x-amz-signature"));
+    if (trustedR2Object) return true;
+    const trustedCdnHost =
+      /(^|\.)workers\.dev$/.test(host) ||
+      /(^|\.)r2\.dev$/.test(host) ||
+      /(^|\.)googleapis\.com$/.test(host) ||
+      /(^|\.)fsl(?:v2)?\.[a-z0-9.-]+$/.test(host) ||
+      /(^|\.)cdn\.[a-z0-9.-]+$/.test(host);
+    const directMediaPath = /\.(?:mkv|mp4|m4v|mov|webm|avi|ts)(?:$|\?)/i.test(parsed.pathname + parsed.search);
+    return trustedCdnHost && directMediaPath;
+  } catch { return false; }
 }
 
 function normalizeProxyHeaders(value: unknown): BehaviorHints["proxyHeaders"] | undefined {
@@ -94,8 +116,16 @@ function normalizeHints(value: unknown): BehaviorHints | undefined {
   if (!isRecord(value)) return undefined;
   const hints: BehaviorHints = { ...value };
   if (isRecord(value.proxyHeaders)) {
-    hints.proxyHeaders = normalizeProxyHeaders(value.proxyHeaders);
-    hints.notWebReady = true;
+    const proxyHeaders = normalizeProxyHeaders(value.proxyHeaders);
+    const hasProxyHeaders = Boolean(
+      proxyHeaders && (Object.keys(proxyHeaders.request ?? {}).length || Object.keys(proxyHeaders.response ?? {}).length)
+    );
+    if (hasProxyHeaders) {
+      hints.proxyHeaders = proxyHeaders;
+      hints.notWebReady = true;
+    } else {
+      delete hints.proxyHeaders;
+    }
   }
   return hints;
 }
@@ -149,15 +179,21 @@ export function normalizeUpstreamResults(
 
   for (const result of results) {
     result.streams.forEach((stream, streamOrder) => {
+      const streamUrl = stream.url;
+      const trustedDirect = result.source.id.toLowerCase() === "hdhub" &&
+        Boolean(streamUrl && isTrustedHdHubDirectUrl(streamUrl));
+      const normalizedStream: StreamObject = { ...stream,
+        ...(nonEmpty(stream.name) ? {} : { name: result.source.name })
+      };
+      if (trustedDirect && normalizedStream.behaviorHints && !normalizedStream.behaviorHints.proxyHeaders) {
+        normalizedStream.behaviorHints = { ...normalizedStream.behaviorHints, notWebReady: false };
+      }
       normalized.push({
-        stream: {
-          ...stream,
-          ...(nonEmpty(stream.name) ? {} : { name: result.source.name })
-        },
+        stream: normalizedStream,
         sourceId: result.source.id,
         sourceName: result.source.name,
         sourceKind: result.source.kind,
-        probePolicy: result.source.probePolicy,
+        probePolicy: trustedDirect ? "trustedDirect" : result.source.probePolicy,
         sourceOrder: result.sourceOrder,
         streamOrder
       });

@@ -14,12 +14,10 @@
     "ADDON_NAME": "Stream Optimizer",
     "ADDON_VERSION": "0.1.0",
     "EXCLUDE_KEYWORDS": "cam,hdcam,ts,telesync,predvd",
-    "UPSTREAMS_JSON": "[{\"id\":\"nuviogdrive\",\"name\":\"Nuvio GDrive\",\"baseUrl\":\"https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"trustedDirect\",\"enabled\":true},{\"id\":\"hdhub\",\"name\":\"HdHub\",\"baseUrl\":\"https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyJ9/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"probe\",\"enabled\":false}]"
-  },
-  "services": [
-    {
-      "binding": "NUVIO_GDRIVE",
-      "service": "nuviogdrive"
-    }
-  ]
+    "UPSTREAMS_JSON": "[{\"id\":\"hdhub\",\"name\":\"HdHub\",\"baseUrl\":\"https://hdhub.thevolecitor.qzz.io/eyJ0b3Jib3giOiJ1bnNldCIsInF1YWxpdGllcyI6IjIxNjBwLDEwODBwLDcyMHAiLCJzb3J0IjoiZGVzYyIsIm1xIjoyLCJtcCI6MiwiY2F0YWxvZ3MiOiIifQ/manifest.json\",\"kind\":\"direct\",\"probePolicy\":\"probe\",\"enabled\":true},{\"id\":\"torrentio\",\"name\":\"Torrentio\",\"baseUrl\":\"https://torrentio.strem.fun/providers=yts,eztv,rarbg,1337x,ext,thepiratebay,torrentgalaxy,uindex,knaben,magnetdl,kickasstorrents%7Clanguage=hindi%7Cqualityfilter=480p,other,scr,cam,unknown%7Climit=5/manifest.json\",\"kind\":\"p2p\",\"probePolicy\":\"skip\",\"enabled\":true}]",
+    "LANGUAGE_FILTER": "hindi",
+    "MIN_SEEDERS": "5",
+    "MAX_PER_PROVIDER_QUALITY": "1",
+    "GLOBAL_BEST_ONLY": "false"
+  }
 }

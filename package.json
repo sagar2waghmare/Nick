@@ -1,20 +1,26 @@
 {
   "name": "stream-optimizer-addon",
-  "version": "0.1.0",
+  "version": "0.4.2",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/**/*.test.ts",
-    "build": "npx esbuild src/index.ts --bundle --format=esm --target=es2022 --outfile=dist/worker.js"
+    "lint": "npm run typecheck && node scripts/audit.mjs",
+    "test": "tsx --test tests/**/*.test.ts",
+    "build": "esbuild src/index.ts --bundle --format=esm --target=es2022 --outfile=dist/worker.js && esbuild edge-proxy/src/index.ts --bundle --format=esm --target=es2022 --outfile=edge-proxy/dist/worker.js && esbuild src/entrypoints/server.ts --bundle --platform=node --format=esm --target=node24 --packages=external --outfile=dist/server.js",
+    "start": "node --env-file=.env dist/server.js",
+    "check": "npm run lint && npm test && npm run build && node --check dist/server.js && node --check dist/worker.js && node --check edge-proxy/dist/worker.js"
   },
   "dependencies": {
-    "hono": "^4.10.4"
+    "@hono/node-server": "^2.1.12",
+    "hono": "^4.10.4",
+    "undici": "^8.14.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261210.1",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3",

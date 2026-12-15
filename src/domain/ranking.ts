@@ -1,0 +1,241 @@
+import { getHostHealth } from "../services/hostHealth.ts";
+import { releaseFingerprint } from "./deduplication.ts";
+import type { Env } from "../config/env.ts";
+import type { HostHealthRecord, NormalizedStream, ProbeResult, RankedStream } from "./types.ts";
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function isP2P(item: NormalizedStream): boolean {
+  return Boolean(item.stream.infoHash) || item.sourceKind === "p2p";
+}
+function textOf(item: NormalizedStream): string {
+  const s = item.stream;
+  return [s.name, s.title, s.description, s.quality, s.resolution, s.codec, s.size,
+    s.fileSize, s.sizeBytes, s.container, s.filename, s.fileName, s.behaviorHints?.filename]
+    .filter((v): v is string | number => typeof v === "string" || typeof v === "number")
+    .join(" ").toLowerCase();
+}
+function normalizedTokens(text: string): string {
+  return text.toLowerCase().replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim();
+}
+function hasHindiIndicator(item: NormalizedStream): boolean {
+  const text = textOf(item);
+  const explicitHindi = /\bhindi\b|\bhin\b|\bhi\b|हिन्दी|हिंदी/iu.test(text);
+  const flag = /🇮🇳/u.test(text);
+  const other = /\b(?:tamil|tam|telugu|malayalam|mal|kannada|kan|marathi|bengali|bangla|punjabi|gujarati|odia)\b/iu.test(text);
+  const multi = /\bmulti[ ._-]?audio\b|\bdual[ ._-]?audio\b|\bmulti\b/iu.test(text);
+  if (multi && !explicitHindi && !flag) return false;
+  if (explicitHindi) return true;
+  return flag && !other;
+}
+function excludedByKeyword(item: NormalizedStream, env: Env): boolean {
+  const text = normalizedTokens(textOf(item));
+  const defaults = "cam,hdcam,ts,telesync,hdts,tc,scr,dvdscr,predvd,r5,hdrip";
+  const keywords = (env.EXCLUDE_KEYWORDS ?? defaults).split(",").map(x => normalizedTokens(x)).filter(Boolean);
+  const builtIn = [
+    /\b(?:hd rip|hdrip|web hdrip|webhdrip|cam|hd cam|hd ts|hdts|telesync|tele sync|telecine|dvd scr|dvdscr|pre dvd|r5|screener|workprint)\b/i,
+    /\b(?:ts|tc|scr)\b/i
+  ];
+  return keywords.some(keyword => new RegExp(`(?:^|[^a-z0-9])${keyword.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9])`, "i").test(text)) || builtIn.some(re => re.test(text));
+}
+function hasAllowedReleaseTag(item: NormalizedStream): boolean {
+  const text = normalizedTokens(textOf(item));
+  const allowed = /\b(?:web(?: dl| rip)?|webrip|blu ray|bluray|bdrip|remux|amzn|amazon|nf|netflix|dsnp|disney(?: plus)?|hulu|atvp|apple tv|hbo|max|paramount(?: plus)?|peacock|hotstar|jio|zee5)\b/i;
+  const disallowed = /\b(?:dvdrip|brrip|bdrip cam|hdrip|hdtv|tvrip|pdtv|sdtv|screener)\b/i;
+  if (disallowed.test(text)) return false;
+  if (allowed.test(text)) return true;
+  // Direct adapters sometimes expose only a clean resolution/codec label. Permit
+  // those links when no hard-blocked source family was detected above.
+  return item.sourceKind === "direct" && Boolean(item.stream.url);
+}
+function validDirectUrl(item: NormalizedStream): boolean {
+  if (!item.stream.url) return false;
+  try { const u = new URL(item.stream.url); return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password; }
+  catch { return false; }
+}
+function validInfoHash(value: unknown): boolean { return typeof value === "string" && /^[a-zA-Z0-9]{20,128}$/.test(value.trim()); }
+function seedersOf(item: NormalizedStream): number | null {
+  const explicit = finiteNumber(item.stream.seeders) ?? finiteNumber(item.stream.seederCount) ?? finiteNumber(item.stream.peers);
+  if (explicit !== null) return explicit;
+  const m = textOf(item).match(/👤\s*(\d+)/u) ?? textOf(item).match(/(\d+)\s*(?:seeders?|seeds?)\b/i);
+  return m ? Number(m[1]) : null;
+}
+function confirmedFailure(probe?: ProbeResult): boolean {
+  return Boolean(probe?.outcome === "FAIL" || (probe?.status !== undefined && (probe.status >= 400)));
+}
+export function qualityBucket(item: NormalizedStream): "2160p" | "1080p" | "720p" | "480p" | "other" {
+  const text = [item.stream.title, item.stream.behaviorHints?.filename, item.stream.description,
+    item.stream.name, item.stream.resolution, item.stream.quality].filter((v): v is string => typeof v === "string").join(" ");
+  const numeric = text.match(/\b(2160|1080|720|480|576|540|360|240)p\b/i)?.[1];
+  if (numeric === "2160") return "2160p";
+  if (numeric === "1080") return "1080p";
+  if (numeric === "720") return "720p";
+  if (numeric) return "480p";
+  if (/\b(?:4k|uhd)\b/i.test(text)) return "2160p";
+  if (/\bfhd\b/i.test(text)) return "1080p";
+  if (/\bhd\b/i.test(text)) return "720p";
+  return "other";
+}
+function isLandingPageHost(item: NormalizedStream): boolean {
+  if (!item.stream.url || isP2P(item)) return false;
+  try { const h = new URL(item.stream.url).hostname.toLowerCase(); return /(^|\.)(?:hubcloud|hubcdn|gdflix|filepress|gdtot|vcloud)\./.test(h); }
+  catch { return false; }
+}
+function sizeBytes(item: NormalizedStream): number | null {
+  const s = item.stream;
+  const direct = finiteNumber(s.sizeBytes) ?? finiteNumber(s.fileSize) ?? finiteNumber(s.size) ?? finiteNumber(s.behaviorHints?.videoSize);
+  if (direct !== null && direct > 0) return direct;
+  const m = textOf(item).match(/(?:💾\s*)?(\d+(?:\.\d+)?)\s*(gib|gb|g|mib|mb|m)\b/i);
+  if (!m) return null;
+  return Number(m[1]) * (/^(?:gib|gb|g)$/i.test(m[2]!) ? 1024 ** 3 : 1024 ** 2);
+}
+function runtimeSeconds(item: NormalizedStream): number | null {
+  const s = item.stream;
+  for (const key of ["runtimeSeconds", "durationSeconds", "runtime"] as const) {
+    const n = finiteNumber(s[key]);
+    if (n && n > 0) return n > 1000 ? n / 1000 : n;
+  }
+  const m = textOf(item).match(/\b(\d{2,3})\s*min\b/i);
+  return m ? Number(m[1]) * 60 : null;
+}
+function bitrateMbps(item: NormalizedStream): number | null {
+  const bytes = sizeBytes(item), runtime = runtimeSeconds(item);
+  return bytes && runtime ? bytes * 8 / runtime / 1_000_000 : null;
+}
+export function bufferAssessment(item: NormalizedStream, speedMbps?: number): { ratio: number | null; label?: string; adjustment: number; requiredMbps: number | null } {
+  const bytes = sizeBytes(item);
+  if (!bytes || !Number.isFinite(speedMbps) || !speedMbps || speedMbps <= 0) {
+    return { ratio: null, adjustment: 0, requiredMbps: null };
+  }
+  const runtime = runtimeSeconds(item) ?? ((item.mediaType === "series" ? 45 : 120) * 60);
+  const requiredMbps = bytes * 8 / runtime / 1_000_000;
+  if (!Number.isFinite(requiredMbps) || requiredMbps <= 0) return { ratio: null, adjustment: 0, requiredMbps: null };
+  const ratio = speedMbps / requiredMbps;
+  if (ratio >= 1.5) return { ratio, label: "⚡ Smooth", adjustment: 12, requiredMbps };
+  if (ratio < 1) return { ratio, adjustment: -Math.min(24, (1 - ratio) * 24), requiredMbps };
+  return { ratio, adjustment: 0, requiredMbps };
+}
+
+function mediaFit(item: NormalizedStream, env: Env): number {
+  const text = textOf(item), gb = (sizeBytes(item) ?? 0) / 1024 ** 3, q = qualityBucket(item);
+  const configured = Number(env.MAX_4K_GB ?? "28");
+  const max4k = Number.isFinite(configured) && configured > 0 ? configured : 28;
+  let score = /\b(?:hevc|h\.265|x265|av1)\b/i.test(text) ? 12 : /\b(?:h\.264|x264|avc)\b/i.test(text) ? 8 : 3;
+  if (/\b(?:web dl|web rip|blu ray|bdrip)\b/i.test(normalizedTokens(text))) score += 8;
+  if (/\bremux\b/i.test(text)) score -= gb > max4k && q === "2160p" ? 22 : 3;
+  if (gb > 0) {
+    const max = q === "2160p" ? max4k : q === "1080p" ? Number(env.MAX_1080P_GB ?? "18") : Number(env.MAX_720P_GB ?? "8");
+    if (Number.isFinite(max) && max > 0 && gb > max) score -= Math.min(35, (gb - max) * 2);
+    if (gb < 0.25) score -= 8;
+  }
+  const bitrate = bitrateMbps(item);
+  const maxBitrate = q === "2160p" ? Number(env.MAX_4K_BITRATE_MBPS ?? "65") : q === "1080p" ? Number(env.MAX_1080P_BITRATE_MBPS ?? "24") : Number(env.MAX_720P_BITRATE_MBPS ?? "12");
+  if (bitrate !== null && Number.isFinite(maxBitrate) && maxBitrate > 0 && bitrate > maxBitrate) score -= Math.min(25, (bitrate - maxBitrate) * 0.4);
+  if (/\batmos\b|\btruehd\b|\bdts[ ._-]?hd\b/i.test(text)) score += 5;
+  else if (/\bddp?\b|\bac3\b|\b5\.1\b/i.test(text)) score += 3;
+  if (/\bmulti[ ._-]?audio\b|\bdual[ ._-]?audio\b/i.test(text)) score += 3;
+  if (hasHindiIndicator(item)) score += 8;
+  return score;
+}
+function reliabilityScore(h: HostHealthRecord): number {
+  if (h.cooldownUntil > Date.now()) return 0;
+  const total = h.okCount + h.failCount;
+  if (!total) return 12;
+  const confidence = Math.min(1, total / 5);
+  const reliability = 12 * (1 - confidence) + (h.okCount / total) * 30 * confidence;
+  const speedBonus = h.emaSpeedMbps && h.emaSpeedMbps > 0 ? Math.min(8, Math.log2(1 + h.emaSpeedMbps) * 1.5) : 0;
+  return reliability + speedBonus;
+}
+function directScore(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord, env: Env): number {
+  const probeScore = probe?.outcome === "PASS" ? (probe.status === 206 ? 35 : 30) + Math.max(0, 12 - (probe.ttfbMs ?? 1200) / 150) + Math.min(10, (probe.sustainedSpeedMbps ?? probe.speedMbps ?? 0) / 5)
+    : item.probePolicy === "trustedDirect" ? 24 : 8;
+  const buffer = bufferAssessment(item, probe?.sustainedSpeedMbps ?? probe?.speedMbps);
+  return Math.min(100, reliabilityScore(health) + probeScore + mediaFit(item, env) + buffer.adjustment + (item.stream.url?.startsWith("https://") ? 8 : 0));
+}
+function p2pScore(item: NormalizedStream, env: Env): number {
+  const seeds = seedersOf(item) ?? 0;
+  const seedScore = seeds <= 0 ? 0 : Math.min(65, Math.round(Math.log10(seeds + 1) / Math.log10(1001) * 65));
+  return Math.min(100, seedScore + mediaFit(item, env) + (seeds >= Number(env.MIN_SEEDERS ?? "5") ? 10 : 0));
+}
+function classOf(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord): RankedStream["streamClass"] {
+  if ((!isP2P(item) && health.cooldownUntil > Date.now()) || probe?.outcome === "FAIL") return "degraded";
+  if (isP2P(item)) return "p2p";
+  if (item.probePolicy === "trustedDirect" || probe?.outcome === "PASS") return "direct-primary";
+  return "direct-unknown";
+}
+function badgeOf(item: NormalizedStream, probe: ProbeResult | undefined): string {
+  if (probe?.outcome === "PASS" && bufferAssessment(item, probe.sustainedSpeedMbps ?? probe.speedMbps).label) return "⚡ Smooth";
+  if (isP2P(item)) return `[P2P • ${Math.round(seedersOf(item) ?? 0)} seeds]`;
+  if (probe?.outcome === "PASS") return `[HTTP ${probe.status ?? "OK"} • ${Math.round(probe.ttfbMs ?? 0)}ms${probe.speedMbps ? ` • ${probe.speedMbps.toFixed(1)}Mbps` : ""}]`;
+  return item.probePolicy === "trustedDirect" ? "[Direct • resolver-verified]" : "[Direct • unverified]";
+}
+function compareRanked(a: RankedStream, b: RankedStream): number {
+  const order: Record<RankedStream["streamClass"], number> = { "direct-primary": 0, "direct-unknown": 1, p2p: 2, degraded: 3 };
+  return order[a.streamClass] - order[b.streamClass] || b.score - a.score || a.item.sourceOrder - b.item.sourceOrder || a.item.streamOrder - b.item.streamOrder || a.originalIndex - b.originalIndex;
+}
+export function filterEligibleStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): NormalizedStream[] {
+  const base = items.filter((item, index) => {
+    const p2p = isP2P(item);
+    if (p2p ? !validInfoHash(item.stream.infoHash) : !validDirectUrl(item)) return false;
+    if (excludedByKeyword(item, env) || !hasAllowedReleaseTag(item) || confirmedFailure(probes.get(index))) return false;
+    if (!["2160p", "1080p", "720p"].includes(qualityBucket(item))) return false;
+    if (item.stream.behaviorHints?.notWebReady === true && probes.get(index)?.outcome !== "PASS") return false;
+    if (/\[web page\]/i.test(textOf(item)) || isLandingPageHost(item)) return false;
+    return true;
+  });
+  // Hindi is preferred within each tier; English-only fills a tier only if that tier has no Hindi candidate.
+  const preferred = base.filter(item => {
+    const tier = qualityBucket(item);
+    return hasHindiIndicator(item) || !base.some(other => qualityBucket(other) === tier && hasHindiIndicator(other));
+  });
+  const p2p = preferred.filter(isP2P);
+  const min = Math.max(1, Math.floor(Number(env.MIN_SEEDERS ?? "5") || 5));
+  const qualifying = p2p.filter(x => (seedersOf(x) ?? -1) >= min);
+  const floor = qualifying.length ? min : 1;
+  return preferred.filter(x => !isP2P(x) || (seedersOf(x) ?? -1) >= floor);
+}
+export async function scoreStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): Promise<RankedStream[]> {
+  const eligible = filterEligibleStreams(items, probes, env);
+  const healthByHost = new Map<string, Promise<HostHealthRecord>>();
+  for (const item of eligible) {
+    if (isP2P(item) || !item.stream.url) continue;
+    try { const host = new URL(item.stream.url).hostname.toLowerCase(); if (!healthByHost.has(host) && healthByHost.size < 16) healthByHost.set(host, getHostHealth(env, host)); } catch { /* validated above */ }
+  }
+  const neutral: HostHealthRecord = { okCount: 0, failCount: 0, consecutiveFails: 0, emaTtfbMs: null, cooldownUntil: 0, updatedAt: 0 };
+  const health = new Map<string, HostHealthRecord>();
+  await Promise.all([...healthByHost].map(async ([host, p]) => health.set(host, await p)));
+  const ranked = eligible.map(item => {
+    const originalIndex = items.indexOf(item), probe = probes.get(originalIndex);
+    let hostHealth = neutral;
+    if (!isP2P(item) && item.stream.url) {
+      try { hostHealth = health.get(new URL(item.stream.url).hostname.toLowerCase()) ?? neutral; } catch { /* no-op */ }
+    }
+    const streamClass = classOf(item, probe, hostHealth);
+    return { item, probe, score: Math.round((isP2P(item) ? p2pScore(item, env) : directScore(item, probe, hostHealth, env)) * 10) / 10,
+      streamClass, badge: badgeOf(item, probe), originalIndex } satisfies RankedStream;
+  }).filter(x => x.streamClass !== "degraded").sort(compareRanked);
+
+  const perBucket = 1; // strict one-best-per-Direct/P2P tier
+  const selected = new Map<string, RankedStream>();
+  for (const candidate of ranked) {
+    const mode = isP2P(candidate.item) ? "p2p" : "direct";
+    const key = `${mode}|${qualityBucket(candidate.item)}`;
+    const count = [...selected.keys()].filter(k => k.startsWith(key + "|")).length;
+    if (count < perBucket) selected.set(`${key}|${count}`, candidate);
+  }
+  const output = [...selected.values()].sort(compareRanked);
+  // Attach same-release Direct mirrors without consuming extra Direct/P2P quality slots.
+  for (const primary of output) {
+    if (isP2P(primary.item)) continue;
+    const key = releaseFingerprint(primary);
+    if (!key) continue;
+    primary.mirrorUrls = ranked
+      .filter(candidate => candidate !== primary && !isP2P(candidate.item) &&
+        releaseFingerprint(candidate) === key && candidate.item.stream.url &&
+        candidate.item.stream.url !== primary.item.stream.url)
+      .map(candidate => candidate.item.stream.url!);
+  }
+  const max = Math.max(1, Math.min(12, Math.floor(Number(env.MAX_STREAMS ?? "6") || 6)));
+  return env.GLOBAL_BEST_ONLY?.trim().toLowerCase() === "true" ? output.slice(0, 1) : output.slice(0, max);
+}

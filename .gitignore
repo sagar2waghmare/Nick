@@ -5,3 +5,22 @@ node_modules/
 .env.*
 dist/
 coverage/
+data/
+
+!.env.example
+*.tmp
+*.bak
+*.old
+*.orig
+*.swp
+*~
+*.log
+.cache/
+.tmp/
+.env.local
+.env.*.local
+.DS_Store
+
+# Generated only when provisioning the standalone edge proxy secret.
+.edge-proxy-secret
+*.secret

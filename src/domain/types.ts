@@ -11,15 +11,6 @@ export interface UpstreamConfig {
   enabled: boolean;
 }
 
-export interface Env {
-  ADDON_NAME?: string;
-  ADDON_VERSION?: string;
-  UPSTREAMS_JSON?: string;
-  EXCLUDE_KEYWORDS?: string;
-  HOST_HEALTH?: KVNamespace;
-  NUVIO_GDRIVE?: Fetcher;
-}
-
 export interface ProxyHeaders {
   request?: Record<string, string>;
   response?: Record<string, string>;
@@ -51,6 +42,7 @@ export interface NormalizedStream {
   probePolicy: ProbePolicy;
   sourceOrder: number;
   streamOrder: number;
+  mediaType?: "movie" | "series";
 }
 
 export interface UpstreamFetchResult {
@@ -65,8 +57,13 @@ export interface ProbeResult {
   host: string;
   status?: number;
   ttfbMs?: number;
+  speedMbps?: number;
+  sustainedSpeedMbps?: number;
   reason?: string;
   checkedAt: number;
+  contentType?: string;
+  magicByteCheck?: "PASS" | "FAIL" | "NOT_APPLICABLE";
+  probeState?: "PROBED" | "CACHED";
 }
 
 export interface HostHealthRecord {
@@ -74,6 +71,7 @@ export interface HostHealthRecord {
   failCount: number;
   consecutiveFails: number;
   emaTtfbMs: number | null;
+  emaSpeedMbps?: number | null;
   cooldownUntil: number;
   updatedAt: number;
 }
@@ -85,6 +83,7 @@ export interface RankedStream {
   streamClass: "direct-primary" | "direct-unknown" | "p2p" | "degraded";
   badge: string;
   originalIndex: number;
+  mirrorUrls?: string[];
 }
 
 export interface AddonManifest {
@@ -94,6 +93,7 @@ export interface AddonManifest {
   description: string;
   resources: string[];
   types: string[];
+  idPrefixes: string[];
   catalogs: Array<{ type: string; id: string; name: string }>;
   behaviorHints: {
     configurable: boolean;
@@ -101,19 +101,6 @@ export interface AddonManifest {
   };
 }
 
-export const GLOBAL_DEADLINE_MS = 4500;
-export const UPSTREAM_TIMEOUT_MS = 2800;
-export const PROBE_TIMEOUT_MS = 1200;
-export const MAX_CONCURRENT_FETCHES = 4;
-export const MAX_PROBES_PER_REQUEST = 3;
 
-export const DEFAULT_UPSTREAMS: UpstreamConfig[] = [
-  {
-    id: "nuviogdrive",
-    name: "Nuvio GDrive",
-    baseUrl: "https://nuviogdrive.smart-upload-stream.workers.dev/manifest.json",
-    kind: "direct",
-    probePolicy: "trustedDirect",
-    enabled: true
-  }
-];
+
+export const DEFAULT_UPSTREAMS: UpstreamConfig[] = [];
