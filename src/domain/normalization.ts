@@ -23,7 +23,7 @@ function nonEmpty(value: unknown): value is string {
 
 function parseSource(value: unknown): UpstreamConfig | null {
   if (!isRecord(value)) return null;
-  const { id, name, baseUrl, kind, probePolicy, enabled } = value;
+  const { id, name, baseUrl, kind, probePolicy, enabled, timeoutMs } = value;
 
   if (
     !nonEmpty(id) || !nonEmpty(name) || !nonEmpty(baseUrl) ||
@@ -48,7 +48,10 @@ function parseSource(value: unknown): UpstreamConfig | null {
     baseUrl: parsed.toString(),
     kind: kind as SourceKind,
     probePolicy: probePolicy as ProbePolicy,
-    enabled: enabled !== false
+    enabled: enabled !== false,
+    timeoutMs: typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? Math.min(4000, Math.max(1000, Math.round(timeoutMs)))
+      : 2200
   };
 }
 

@@ -12,7 +12,7 @@ import { applyEdgeProxy } from "../services/edgeProxy.ts";
 import { getFailoverTokenTtlSeconds } from "../config/env.ts";
 import { isHubCloudLanding, resolveHubCloudDirect } from "../services/hubcloudResolver.ts";
 import { extractStreams, getUpstreams, normalizeUpstreamResults } from "../domain/normalization.ts";
-import { GLOBAL_DEADLINE_MS, INITIAL_PROBE_RANGE_BYTES, INITIAL_SAMPLE_TIME_CAP_MS, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, MINIMUM_PROBE_BUDGET_MS, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
+import { GLOBAL_DEADLINE_MS, INITIAL_PROBE_RANGE_BYTES, INITIAL_SAMPLE_TIME_CAP_MS, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, MINIMUM_PROBE_BUDGET_MS, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS, MAX_UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
 import type { Env } from "../config/env.ts";
 import type { AddonManifest, UpstreamConfig, UpstreamFetchResult } from "../domain/types.ts";
 import { acquireProviderPermit, getProviderHealthSummary, recordProviderPerformance, recordProviderResult, releaseProviderPermit } from "../services/providerHealth.ts";
@@ -68,7 +68,7 @@ async function fetchUpstream(
     await releaseProviderPermit(env, source.id);
     return { source, streams: [], sourceOrder, error: "Global deadline reached" };
   }
-  const timeoutMs = budget.upstreamTimeoutMs();
+  const timeoutMs = Math.min(source.timeoutMs, budget.upstreamTimeoutMs());
   if (timeoutMs <= 0) {
     await releaseProviderPermit(env, source.id);
     return { source, streams: [], sourceOrder, error: "No upstream budget remains" };
@@ -284,7 +284,7 @@ app.get("/stream/:type/:id", async c => {
 
   const requestStartedAt = Date.now();
   try {
-    const budget = new AdaptiveRequestBudget(requestStartedAt, GLOBAL_DEADLINE_MS, UPSTREAM_TIMEOUT_MS, MINIMUM_PROBE_BUDGET_MS);
+    const budget = new AdaptiveRequestBudget(requestStartedAt, GLOBAL_DEADLINE_MS, MAX_UPSTREAM_TIMEOUT_MS, MINIMUM_PROBE_BUDGET_MS);
     const settled = await Promise.allSettled(upstreams.slice(0, MAX_CONCURRENT_FETCHES).map((source, index) =>
       fetchUpstream(source, index, type, id, controller.signal, c.env, budget)
     ));

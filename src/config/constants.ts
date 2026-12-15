@@ -1,6 +1,7 @@
 /** Runtime budgets shared by the Worker and Node.js entrypoints. */
-export const GLOBAL_DEADLINE_MS = 4500;
+export const GLOBAL_DEADLINE_MS = 5500;
 export const UPSTREAM_TIMEOUT_MS = 2200;
+export const MAX_UPSTREAM_TIMEOUT_MS = 4000;
 export const MINIMUM_PROBE_BUDGET_MS = 1800;
 export const PROBE_TIMEOUT_MS = 2500;
 export const MAX_CONCURRENT_FETCHES = 8;

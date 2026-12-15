@@ -5,7 +5,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import app from "../../src/http/app.ts";
 import { canonicalizeMediaUrl, deduplicateRankedStreams, deduplicateStreams } from "../../src/domain/deduplication.ts";
-import { extractStreams, normalizeUpstreamResults } from "../../src/domain/normalization.ts";
+import { extractStreams, getUpstreams, normalizeUpstreamResults } from "../../src/domain/normalization.ts";
 import { probeCacheKeyForUrl, probeStreams } from "../../src/services/prober.ts";
 import { scoreStreams, filterEligibleStreams, qualityBucket, bufferAssessment } from "../../src/domain/ranking.ts";
 import { formatRankedStream, starRating, starString } from "../../src/domain/presentation.ts";
@@ -26,7 +26,7 @@ import type { Env } from "../../src/config/env.ts";
 import type { NormalizedStream, StreamObject, UpstreamConfig } from "../../src/domain/types.ts";
 
 function source(overrides: Partial<UpstreamConfig> = {}): UpstreamConfig {
-  return { id: "test", name: "Test Adapter", baseUrl: "https://adapter.example/manifest.json", kind: "direct", probePolicy: "skip", enabled: true, ...overrides };
+  return { id: "test", name: "Test Adapter", baseUrl: "https://adapter.example/manifest.json", kind: "direct", probePolicy: "skip", enabled: true, timeoutMs: 2200, ...overrides };
 }
 function item(url: string, overrides: Partial<NormalizedStream> = {}): NormalizedStream {
   const stream: StreamObject = { url, name: "Test 1080p WEB-DL", ...(overrides.stream ?? {}) };
@@ -48,6 +48,52 @@ function kvMock(initial: Record<string, unknown> = {}) {
   };
   return { kv, writes, reads, data };
 }
+
+
+test("upstream timeoutMs defaults to 2200, clamps valid numbers, and ignores invalid values", () => {
+  const base = { id: "provider", name: "Provider", baseUrl: "https://provider.example/manifest.json", kind: "direct", probePolicy: "skip", enabled: true };
+  const parse = (timeoutMs?: unknown) => getUpstreams({ UPSTREAMS_JSON: JSON.stringify([{ ...base, ...(timeoutMs === undefined ? {} : { timeoutMs }) }]) })[0]?.timeoutMs;
+  assert.equal(parse(), 2200);
+  assert.equal(parse(3500), 3500);
+  assert.equal(parse(1), 1000);
+  assert.equal(parse(999), 1000);
+  assert.equal(parse(4500), 4000);
+  assert.equal(parse(40000), 4000);
+  assert.equal(parse("3500"), 2200);
+  assert.equal(parse("invalid"), 2200);
+  assert.equal(parse(0), 2200);
+  assert.equal(parse(-50), 2200);
+});
+
+test("3500ms provider timeout does not extend fast provider's 2200ms timeout", async () => {
+  const env: Env = { UPSTREAMS_JSON: JSON.stringify([
+    source({ id: "fast", baseUrl: "https://fast.example/manifest.json", timeoutMs: 2200 }),
+    source({ id: "slow", baseUrl: "https://slow.example/manifest.json", timeoutMs: 3500 })
+  ]), LANGUAGE_FILTER: "off" };
+  const originalFetch = globalThis.fetch;
+  const outcomes = new Map<string, string>();
+  globalThis.fetch = async (input, init) => {
+    const key = String(input).includes("fast.example") ? "fast" : "slow";
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        clearTimeout(timer);
+        outcomes.set(key, "completed");
+        resolve(Response.json({ streams: [] }));
+      }, 2600);
+      (init?.signal as AbortSignal).addEventListener("abort", () => {
+        clearTimeout(timer);
+        outcomes.set(key, "aborted");
+        reject(new DOMException("Aborted", "AbortError"));
+      }, { once: true });
+    });
+  };
+  try {
+    const response = await app.fetch(new Request("https://addon.example/stream/movie/tt123.json"), env);
+    assert.equal(response.status, 200);
+    assert.equal(outcomes.get("fast"), "aborted");
+    assert.equal(outcomes.get("slow"), "completed");
+  } finally { globalThis.fetch = originalFetch; }
+});
 
 test("manifest schema, CORS and supported types", async () => {
   const response = await app.fetch(new Request("https://addon.example/manifest.json"), { UPSTREAMS_JSON: "[]" });
@@ -685,23 +731,23 @@ test("stream endpoint excludes direct links when every live probe confirms failu
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test("skips live probes when less than 900ms remains after upstream fan-out", async () => {
-  const env: Env = { UPSTREAMS_JSON: JSON.stringify([source({ probePolicy: "probe" })]), LANGUAGE_FILTER: "off" };
+test("reserves probe headroom after a longer per-provider upstream fetch", async () => {
+  const env: Env = { UPSTREAMS_JSON: JSON.stringify([source({ probePolicy: "probe", timeoutMs: 4000 })]), LANGUAGE_FILTER: "off" };
   const originalFetch = globalThis.fetch;
   let calls = 0;
   globalThis.fetch = async input => {
     calls++;
     if (String(input).includes("/stream/movie/")) {
-      await new Promise(resolve => setTimeout(resolve, 3700));
+      await new Promise(resolve => setTimeout(resolve, 3500));
       return Response.json({ streams: [{ url: "https://media.example/late.mp4", name: "Hindi 1080p WEB-DL" }] });
     }
-    throw new Error("probe should have been skipped");
+    return new Response(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3]), { status: 206, headers: { "content-type": "application/octet-stream" } });
   };
   try {
     const response = await app.fetch(new Request("https://addon.example/stream/movie/tt456.json"), env);
     const body = await response.json() as { streams: Array<{ name: string }> };
     assert.equal(response.status, 200);
-    assert.equal(calls, 1);
+    assert.equal(calls, 2);
     assert.equal(body.streams.length, 1);
     assert.match(body.streams[0]!.name, /^1080p • [★☆]{5}$/);
   } finally { globalThis.fetch = originalFetch; }

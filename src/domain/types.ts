@@ -9,6 +9,7 @@ export interface UpstreamConfig {
   kind: SourceKind;
   probePolicy: ProbePolicy;
   enabled: boolean;
+  timeoutMs: number;
 }
 
 export interface ProxyHeaders {
