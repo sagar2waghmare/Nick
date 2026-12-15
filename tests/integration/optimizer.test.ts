@@ -8,7 +8,7 @@ import { canonicalizeMediaUrl, deduplicateRankedStreams, deduplicateStreams } fr
 import { extractStreams, normalizeUpstreamResults } from "../../src/domain/normalization.ts";
 import { probeCacheKeyForUrl, probeStreams } from "../../src/services/prober.ts";
 import { scoreStreams, filterEligibleStreams, qualityBucket, bufferAssessment } from "../../src/domain/ranking.ts";
-import { formatRankedStream } from "../../src/domain/presentation.ts";
+import { formatRankedStream, starRating, starString } from "../../src/domain/presentation.ts";
 import { createMirrorPlayUrl, resolveMirrorPlay, clearMirrorSetsForTests } from "../../src/services/mirrorFailover.ts";
 import { applyEdgeProxy, getEdgeProxyConfig } from "../../src/services/edgeProxy.ts";
 import { getFailoverTokenTtlSeconds } from "../../src/config/env.ts";
@@ -344,7 +344,7 @@ test("ranker applies exclusions, 100-point bounds, class order and fallback cand
   const excluded = item("https://media.example/cam.mp4", { stream: { url: "https://media.example/cam.mp4", name: "CAM 1080p" } });
   const items = [unknown, p2p, excluded, direct720, direct];
   const ranked = await scoreStreams(items, new Map(), env);
-  assert.deepEqual(ranked.map(x => x.streamClass), ["direct-primary", "direct-primary", "p2p"]);
+  assert.deepEqual(ranked.map(x => x.streamClass), ["direct-unknown", "direct-unknown", "p2p"]);
   assert.ok(ranked[0]!.score >= ranked[1]!.score); // descending within class
   assert.ok(ranked.every(x => x.score >= 0 && x.score <= 100));
   const allFail = new Map([[0, { outcome: "FAIL", host: "media.example", status: 403, checkedAt: Date.now() } as const]]);
@@ -405,8 +405,8 @@ test("HdHub PixelDrain direct files are probed and clear notWebReady only after 
     assert.equal(body.streams.length, 1);
     assert.equal(body.streams[0]!.url, "https://pixeldrain.com/api/file/AbCdEf123");
     assert.equal(body.streams[0]!.behaviorHints?.notWebReady, false);
-    assert.match(body.streams[0]!.name, /^1080p \(Direct\)/);
-    assert.equal(body.streams[0]!.description?.includes("⚡ Direct"), true);
+    assert.match(body.streams[0]!.name, /^1080p • [★☆]{5}$/);
+    assert.match(body.streams[0]!.description ?? "", /HdHub · PixelDrain Direct/);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -638,7 +638,7 @@ test("skips live probes when less than 900ms remains after upstream fan-out", as
     assert.equal(response.status, 200);
     assert.equal(calls, 1);
     assert.equal(body.streams.length, 1);
-    assert.match(body.streams[0]!.name, /^1080p \(Direct\)/);
+    assert.match(body.streams[0]!.name, /^1080p • [★☆]{5}$/);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -741,10 +741,8 @@ test("SELection-style cards format HdHub and Torrentio metadata and set native v
   }])[0]!;
   const hdhubRanked = await scoreStreams([hdhub], new Map(), { LANGUAGE_FILTER: "hindi", EXCLUDE_KEYWORDS: "cam,hdcam,ts,telesync,predvd" });
   const hdhubCard = formatRankedStream(hdhubRanked[0]!);
-  assert.match(hdhubCard.name!, /^1080p \(Direct\)\n\(BluRay\)\n[★☆]{5}$/);
-  assert.match(hdhubCard.description!, /🎬 Dangal \(2016\)/);
-  assert.match(hdhubCard.description!, /📦 3\.2 GB ‧ ⚡ Direct/);
-  assert.match(hdhubCard.description!, /⚙️ HdHub ‧ PixelDrain/);
+  assert.match(hdhubCard.name!, /^1080p • [★☆]{5}$/);
+  assert.match(hdhubCard.description!, /^Unprobed · Speed\/TTFB unavailable\n🎬 HdHub · PixelDrain Direct\n🎞️ H\.264 · Hindi · 3\.2 GB$/);
   assert.equal(hdhubCard.behaviorHints?.videoSize, 3435973837);
   assert.equal(hdhubCard.behaviorHints?.notWebReady, false);
 
@@ -758,10 +756,8 @@ test("SELection-style cards format HdHub and Torrentio metadata and set native v
   });
   const torrentioRanked = await scoreStreams([torrentio], new Map(), { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5" });
   const torrentioCard = formatRankedStream(torrentioRanked[0]!);
-  assert.match(torrentioCard.name!, /^1080p \(P2P\)\n\(BluRay\)\n[★☆]{5}$/);
-  assert.match(torrentioCard.description!, /🎬 The Odyssey \(2026\)/);
-  assert.match(torrentioCard.description!, /👤 373 seeds/);
-  assert.match(torrentioCard.description!, /⚙️ Torrentio ‧ EXT/);
+  assert.match(torrentioCard.name!, /^P2P 1080p • [★☆]{5}$/);
+  assert.match(torrentioCard.description!, /^👤 373 seeders\n🎬 Torrentio · P2P\n🎞️ H\.264 · Hindi · 3\.76 GB$/);
   assert.equal(torrentioCard.behaviorHints?.videoSize, Math.round(3.76 * 1024 ** 3));
   assert.doesNotMatch(torrentioCard.description!, /undefined|\n\s*\n/);
 
@@ -769,7 +765,7 @@ test("SELection-style cards format HdHub and Torrentio metadata and set native v
     infoHash: "b".repeat(40), seeders: 1, title: "Spider Man Brand New Day (2026) TRUE WEB-DL 2160p HEVC Hindi", name: "Torrentio 4K"
   } });
   const spiderRanked = await scoreStreams([spider], new Map(), { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "1" });
-  assert.match(formatRankedStream(spiderRanked[0]!).description!, /🎬 Spider Man Brand New Day \(2026\)/);
+  assert.match(formatRankedStream(spiderRanked[0]!).description!, /🎞️ HEVC · Hindi/);
   assert.doesNotMatch(formatRankedStream(spiderRanked[0]!).description!, /TRUE/);
 });
 
@@ -920,7 +916,7 @@ test("output supports six Direct/P2P tier slots, Direct precedes P2P, and one it
   ];
   const ranked = await scoreStreams(entries, new Map(), { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5", MAX_PER_PROVIDER_QUALITY: "1" });
   assert.equal(ranked.length, 6);
-  assert.deepEqual(ranked.map(x => x.streamClass), ["direct-primary", "direct-primary", "direct-primary", "p2p", "p2p", "p2p"]);
+  assert.deepEqual(ranked.map(x => x.streamClass), ["direct-unknown", "direct-unknown", "direct-unknown", "p2p", "p2p", "p2p"]);
   assert.equal(new Set(ranked.map(x => `${x.item.sourceKind}|${x.item.sourceId}|${qualityBucket(x.item)}`)).size, ranked.length);
   assert.equal(ranked.slice(0, 3).every(x => !x.item.stream.infoHash), true);
 });
@@ -1068,7 +1064,7 @@ test("buffer rank boost selects smooth Direct over a slow remux in the same rele
   assert.equal(ranked[0]?.item.stream.url, "https://fast.example/movie.mkv");
   assert.equal(ranked[0]?.badge, "⚡ Smooth");
   assert.deepEqual(ranked[0]?.mirrorUrls, ["https://slow.example/movie.mkv"]);
-  assert.match(formatRankedStream(ranked[0]!).description ?? "", /Smooth buffer headroom/);
+  assert.match(formatRankedStream(ranked[0]!).description ?? "", /· Smooth/);
 });
 
 test("dual-offset probe samples bytes 0-256KB and a 64KB range at 40 percent; uses slower sustained speed", async () => {
@@ -1690,4 +1686,80 @@ test("stream response substitutes the signed /play URL for same-release Direct m
     assert.equal(play.href.includes("primary-stream.example"), false);
     assert.equal(play.href.includes("backup-stream.example"), false);
   } finally { globalThis.fetch = originalFetch; clearMirrorSetsForTests(); }
+});
+
+test("composite ranker puts fastest smooth Direct 1080p ahead of slow risky 4K and P2P", async () => {
+  const fast = item("https://phase3-fast.example/movie.mkv", { sourceId: "fast-provider", sourceName: "Fast CDN", probePolicy: "probe", stream: { url: "https://phase3-fast.example/movie.mkv", name: "Hindi 1080p WEB-DL HEVC", sizeBytes: 1024 ** 3 } });
+  const slow4k = item("https://phase3-slow.example/movie.mkv", { sourceId: "slow-provider", sourceName: "Slow CDN", probePolicy: "probe", stream: { url: "https://phase3-slow.example/movie.mkv", name: "Hindi 2160p WEB-DL HEVC", sizeBytes: 24 * 1024 ** 3 } });
+  const p2p = item("", { sourceId: "torrentio", sourceName: "Torrentio", sourceKind: "p2p", stream: { infoHash: "f".repeat(40), name: "Hindi 1080p WEB-DL", seeders: 900 } });
+  const probes = new Map([
+    [0, { outcome: "PASS", host: "phase3-fast.example", status: 206, firstByteMs: 95, ttfbMs: 95, effectiveMbps: 32, supportsRanges: true, rangeDegraded: false, confidence: "high", checkedAt: Date.now() } as const],
+    [1, { outcome: "PASS", host: "phase3-slow.example", status: 206, firstByteMs: 1800, ttfbMs: 1800, effectiveMbps: 0.5, supportsRanges: true, rangeDegraded: false, confidence: "low", checkedAt: Date.now() } as const]
+  ]);
+  const ranked = await scoreStreams([fast, slow4k, p2p], probes, { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5" });
+  assert.equal(ranked[0]?.item.stream.url, fast.stream.url);
+  assert.equal(ranked[0]?.streamClass, "direct-primary");
+  assert.equal(ranked.at(-1)?.item.stream.url, slow4k.stream.url);
+  assert.equal(ranked.at(-1)?.streamClass, "degraded");
+});
+
+test("unprobed Direct candidates rank by persisted host and provider EWMA speed, TTFB and reliability", async () => {
+  clearProviderHealthForTests();
+  const store = kvMock({
+    "host:phase3-ewma-fast.example": { okCount: 18, failCount: 1, consecutiveFails: 0, emaTtfbMs: 75, emaSpeedMbps: 82, cooldownUntil: 0, updatedAt: 100 },
+    "host:phase3-ewma-slow.example": { okCount: 5, failCount: 8, consecutiveFails: 0, emaTtfbMs: 1100, emaSpeedMbps: 2, cooldownUntil: 0, updatedAt: 100 },
+    "provider:v1:phase3-fast-provider": { providerId: "phase3-fast-provider", okCount: 20, failCount: 1, consecutiveFails: 0, emaLatencyMs: 65, emaDeliveredMbps: 75, cooldownUntil: 0, halfOpenLeaseUntil: 0, updatedAt: 100 },
+    "provider:v1:phase3-slow-provider": { providerId: "phase3-slow-provider", okCount: 4, failCount: 10, consecutiveFails: 0, emaLatencyMs: 1400, emaDeliveredMbps: 1, cooldownUntil: 0, halfOpenLeaseUntil: 0, updatedAt: 100 }
+  });
+  const fast = item("https://phase3-ewma-fast.example/a.mkv", { sourceId: "phase3-fast-provider", probePolicy: "trustedDirect", stream: { url: "https://phase3-ewma-fast.example/a.mkv", name: "Hindi 1080p WEB-DL" } });
+  const slow = item("https://phase3-ewma-slow.example/b.mkv", { sourceId: "phase3-slow-provider", probePolicy: "trustedDirect", stream: { url: "https://phase3-ewma-slow.example/b.mkv", name: "Hindi 1080p WEB-DL" } });
+  const ranked = await scoreStreams([slow, fast], new Map(), { LANGUAGE_FILTER: "hindi", HOST_HEALTH: store.kv, PROVIDER_HEALTH: store.kv });
+  assert.equal(ranked[0]?.item.sourceId, "phase3-fast-provider");
+  assert.equal(ranked[0]?.streamClass, "direct-unknown");
+});
+
+test("risky and HTTP 200 range-degraded Directs fall below healthy Direct and strong P2P with star caps", async () => {
+  const healthy = item("https://phase3-healthy.example/ok.mkv", { sourceId: "healthy", probePolicy: "probe", stream: { url: "https://phase3-healthy.example/ok.mkv", name: "Hindi 1080p WEB-DL", sizeBytes: 1024 ** 3 } });
+  const risky = item("https://phase3-risky.example/slow.mkv", { sourceId: "risky", probePolicy: "probe", stream: { url: "https://phase3-risky.example/slow.mkv", name: "Hindi 1080p WEB-DL", sizeBytes: 12 * 1024 ** 3 } });
+  const noSeek = item("https://phase3-noseek.example/200.mkv", { sourceId: "noseek", probePolicy: "probe", stream: { url: "https://phase3-noseek.example/200.mkv", name: "Hindi 1080p WEB-DL", sizeBytes: 1024 ** 3 } });
+  const p2p = item("", { sourceId: "torrentio-phase3", sourceName: "Torrentio", sourceKind: "p2p", stream: { infoHash: "e".repeat(40), name: "Hindi 1080p WEB-DL", seeders: 1000 } });
+  const probes = new Map([
+    [0, { outcome: "PASS", host: "phase3-risky.example", status: 206, firstByteMs: 1500, effectiveMbps: 0.2, supportsRanges: true, rangeDegraded: false, confidence: "low", checkedAt: Date.now() } as const],
+    [2, { outcome: "PASS", host: "phase3-noseek.example", status: 200, firstByteMs: 300, effectiveMbps: 35, supportsRanges: false, rangeDegraded: true, confidence: "high", checkedAt: Date.now() } as const],
+    [3, { outcome: "PASS", host: "phase3-healthy.example", status: 206, firstByteMs: 100, effectiveMbps: 35, supportsRanges: true, rangeDegraded: false, confidence: "high", checkedAt: Date.now() } as const]
+  ]);
+  const ranked = await scoreStreams([risky, p2p, noSeek, healthy], probes, { LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5" });
+  assert.equal(ranked[0]?.item.stream.url, healthy.stream.url);
+  assert.equal(ranked.find(x => x.item.stream.infoHash)?.streamClass, "p2p");
+  const riskyRank = ranked.find(x => x.item.stream.url === risky.stream.url)!;
+  const noSeekRank = ranked.find(x => x.item.stream.url === noSeek.stream.url)!;
+  assert.equal(riskyRank.streamClass, "degraded");
+  assert.equal(noSeekRank.streamClass, "degraded");
+  assert.ok(starRating(riskyRank) <= 2);
+  assert.ok(starRating(noSeekRank) <= 2);
+});
+
+test("star tiers and Nuvio cards are deterministic, three-line, and include mirror and P2P formatting", () => {
+  const make = (score: number, probe: any, streamClass: any = "direct-primary", p2p = false): any => ({
+    item: item(p2p ? "" : "https://phase3-card.r2.dev/movie.mkv", {
+      sourceId: p2p ? "torrentio-card" : "hdhub-card", sourceName: p2p ? "Torrentio" : "HdHub",
+      sourceKind: p2p ? "p2p" : "direct",
+      stream: p2p ? { infoHash: "d".repeat(40), name: "Hindi 1080p WEB-DL HEVC", seeders: 373, sizeBytes: 2.4 * 1024 ** 3 }
+        : { url: "https://phase3-card.r2.dev/movie.mkv", name: "Hindi 1080p WEB-DL HEVC", sizeBytes: 2.4 * 1024 ** 3 }
+    }), score, probe, streamClass, badge: probe?.headroom === "smooth" ? "⚡ Smooth" : probe?.headroom === "playable" ? "✓ Playable" : "⚠️ Risky",
+    originalIndex: score, mirrorUrls: p2p ? undefined : ["https://mirror-a.example/movie.mkv", "https://mirror-b.example/movie.mkv"]
+  });
+  const five = make(91, { outcome: "PASS", status: 206, firstByteMs: 140, effectiveMbps: 48.2, supportsRanges: true, rangeDegraded: false, headroom: "smooth", confidence: "high" });
+  const four = make(78, { outcome: "PASS", status: 206, supportsRanges: true, rangeDegraded: false, headroom: "playable" });
+  const threeP2P = make(99, undefined, "p2p", true);
+  const two = make(80, { outcome: "PASS", status: 200, supportsRanges: false, rangeDegraded: true, headroom: "playable" }, "degraded");
+  const one = make(90, { outcome: "PASS", status: 206, supportsRanges: true, rangeDegraded: false, headroom: "risky" }, "degraded");
+  assert.deepEqual([five, four, threeP2P, two, one].map(starRating), [5, 4, 3, 1, 1]);
+  assert.deepEqual([1, 2, 3, 4, 5].map(starString), ["★☆☆☆☆", "★★☆☆☆", "★★★☆☆", "★★★★☆", "★★★★★"]);
+  const directCard = formatRankedStream(five);
+  assert.equal(directCard.name, "⚡ 1080p • ★★★★★");
+  assert.equal(directCard.description, "⚡ 48.2 Mbps · 140ms · Smooth\n🎬 HdHub · R2 Direct · +2 mirrors\n🎞️ HEVC · Hindi · 2.4 GB");
+  const p2pCard = formatRankedStream(threeP2P);
+  assert.equal(p2pCard.name, "P2P 1080p • ★★★☆☆");
+  assert.equal(p2pCard.description, "👤 373 seeders\n🎬 Torrentio · P2P\n🎞️ HEVC · Hindi · 2.4 GB");
 });

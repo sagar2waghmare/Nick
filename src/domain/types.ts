@@ -88,7 +88,7 @@ export interface RankedStream {
   item: NormalizedStream;
   probe?: ProbeResult;
   score: number;
-  streamClass: "direct-primary" | "direct-unknown" | "p2p" | "degraded";
+  streamClass: "direct-primary" | "direct-unknown" | "p2p" | "degraded" | "p2p-weak";
   badge: string;
   originalIndex: number;
   mirrorUrls?: string[];

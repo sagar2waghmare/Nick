@@ -52,11 +52,13 @@ Optional `EXCLUDE_KEYWORDS` is a comma-separated list of terms to exclude from s
 
 Release eligibility hard-blocks CAM/HDCAM, TS/HDTS/TELESYNC, TC, SCR/DVDSCR, PreDVD, R5, HDRip (including punctuation variants), and unsupported rip/TV-source families. Direct streams may be accepted when the provider omits a release-source tag, provided no blocked source label is present; OTT labels such as WEB, AMZN, NF, DSNP, and similar are accepted. Untagged P2P releases remain provenance-gated.
 
-## Ranking (Phase 4)
+## Ranking (v0.5.0 Phase 3)
 
 The eligibility stage rejects malformed stream locators, confirmed failed probes, and configured excluded keywords. Unknown probe outcomes and streams without optional size, bitrate, or seeder metadata remain eligible.
 
-Eligible direct HTTP streams are scored on host reliability, probe status/TTFB, media fit, and URL/header readiness. P2P streams are scored on seeder availability, resolution/codec fit, and metadata completeness. Results are merged deterministically: trusted or probe-passing direct streams, unknown direct streams, P2P streams, then cooldown/degraded fallbacks. Badges report observed facts only; they do not promise playback speed or buffering performance.
+Direct streams receive a deterministic 0–100 composite score: live measured throughput, confidence and bitrate headroom (40%); persisted host and provider EWMA speed/reliability (25%); true first-byte latency, falling back to persisted TTFB (20%); and HTTP range plus route health (15%). Codec, language and resolution are bounded tie-breakers only among smooth streams, so a fast playable 1080p result is not displaced by a slow 4K release. Ordering is fastest healthy Direct first, then unprobed Direct and strong P2P, then risky/range-degraded Direct and weak P2P. `MAX_PER_PROVIDER_QUALITY` is enforced after ranking. Torrentio remains an optional P2P upstream configured through `UPSTREAMS_JSON`.
+
+Nuvio/Stremio cards use deterministic 1–5 stars: five stars require smooth headroom and HTTP 206; four require smooth/playable headroom and range support; three is the ceiling for P2P; HTTP 200-only/no-seek results are capped at two; risky or degraded results are capped at one or two. The card name is compact quality plus stars (for example `⚡ 1080p • ★★★★★` or `P2P 1080p • ★★★☆☆`). Descriptions are exactly three lines: measured Mbps/first-byte latency/headroom (or P2P seeders), provider/route/mirror count, and codec/language/file size. Ratings are comparative preflight signals, not guarantees of sustained playback speed.
 
 The health store uses per-host KV records, EWMA TTFB/speed, a three-minute cooldown after three consecutive failures, and a ten-minute write throttle with cooldown-transition exceptions. `/health` exposes only masked host labels and aggregate health measurements.
 

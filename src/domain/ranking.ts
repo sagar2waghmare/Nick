@@ -1,4 +1,5 @@
 import { getHostHealth } from "../services/hostHealth.ts";
+import { getProviderHealth } from "../services/providerHealth.ts";
 import { mirrorBucket, releaseFingerprint } from "./deduplication.ts";
 import type { Env } from "../config/env.ts";
 import type { HostHealthRecord, NormalizedStream, ProbeResult, RankedStream } from "./types.ts";
@@ -146,31 +147,50 @@ function mediaFit(item: NormalizedStream, env: Env): number {
   if (hasHindiIndicator(item)) score += 8;
   return score;
 }
-function reliabilityScore(h: HostHealthRecord): number {
-  if (h.cooldownUntil > Date.now()) return 0;
-  const total = h.okCount + h.failCount;
-  if (!total) return 12;
-  const confidence = Math.min(1, total / 5);
-  const reliability = 12 * (1 - confidence) + (h.okCount / total) * 30 * confidence;
-  const speedBonus = h.emaSpeedMbps && h.emaSpeedMbps > 0 ? Math.min(8, Math.log2(1 + h.emaSpeedMbps) * 1.5) : 0;
-  return reliability + speedBonus;
+function normalizedSpeed(value: number | null | undefined): number {
+  return value && value > 0 ? 100 * (1 - Math.exp(-value / 35)) : 0;
 }
-function directScore(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord, env: Env): number {
-  const probeScore = probe?.outcome === "PASS" ? (probe.supportsRanges ? 38 : 24) + Math.max(0, 12 - (probe.firstByteMs ?? probe.ttfbMs ?? 1200) / 150) + Math.min(12, (probe.effectiveMbps ?? probe.sustainedSpeedMbps ?? probe.speedMbps ?? 0) / 5)
-    : item.probePolicy === "trustedDirect" ? 24 : 8;
-  const buffer = bufferAssessment(item, probe?.effectiveMbps ?? probe?.sustainedSpeedMbps ?? probe?.speedMbps, probe?.supportsRanges, probe?.rangeDegraded);
-  return Math.min(100, reliabilityScore(health) + probeScore + mediaFit(item, env) + buffer.adjustment + (item.stream.url?.startsWith("https://") ? 8 : 0));
+function reliabilityRatio(ok: number, fail: number): number {
+  const total = Math.max(0, ok) + Math.max(0, fail);
+  return total ? (ok + 2) / (total + 4) * 100 : 50;
+}
+function directScore(item: NormalizedStream, probe: ProbeResult | undefined, host: HostHealthRecord,
+  provider: Awaited<ReturnType<typeof getProviderHealth>>, env: Env): number {
+  const measured = probe?.effectiveMbps ?? probe?.sustainedSpeedMbps ?? probe?.speedMbps ?? null;
+  const headroom = probe?.headroom ?? bufferAssessment(item, measured ?? undefined, probe?.supportsRanges, probe?.rangeDegraded).tier;
+  const confidence = probe?.confidence === "high" ? 100 : probe?.confidence === "medium" ? 78 : probe?.confidence === "low" ? 55 : probe?.outcome === "PASS" ? 70 : 42;
+  const headroomScore = headroom === "smooth" ? 100 : headroom === "playable" ? 72 : headroom === "risky" ? 0 : 42;
+  const live = (normalizedSpeed(measured) * 0.65 + confidence * 0.15 + headroomScore * 0.20) * 0.40;
+  const hostSpeed = normalizedSpeed(host.emaSpeedMbps);
+  const providerSpeed = normalizedSpeed(provider.emaDeliveredMbps);
+  const hostReliability = reliabilityRatio(host.okCount, host.failCount);
+  const providerReliability = reliabilityRatio(provider.okCount, provider.failCount);
+  const persisted = ((hostSpeed * 0.5 + hostReliability * 0.5) * 0.5 +
+    (providerSpeed * 0.5 + providerReliability * 0.5) * 0.5) * 0.25;
+  const firstByte = probe?.firstByteMs ?? probe?.ttfbMs ?? host.emaTtfbMs ?? provider.emaLatencyMs ?? probe?.headerMs ?? null;
+  const latencyScore = firstByte === null ? 45 : 100 * Math.exp(-Math.max(0, firstByte) / 1200);
+  const latency = latencyScore * 0.20;
+  const rangeScore = probe?.supportsRanges ? 100 : probe?.rangeDegraded || probe?.status === 200 ? 15 : 55;
+  const routeScore = rangeScore * 0.85 + (item.stream.url?.startsWith("https://") ? 15 : 0);
+  const route = routeScore * 0.15;
+  // Quality/codec/language is deliberately a small tie-breaker, never a speed substitute.
+  const tieBreak = headroom === "smooth" ? Math.max(0, Math.min(4, mediaFit(item, env) * 0.08)) : 0;
+  return Math.max(0, Math.min(100, live + persisted + latency + route + tieBreak));
 }
 function p2pScore(item: NormalizedStream, env: Env): number {
   const seeds = seedersOf(item) ?? 0;
   const seedScore = seeds <= 0 ? 0 : Math.min(65, Math.round(Math.log10(seeds + 1) / Math.log10(1001) * 65));
   return Math.min(100, seedScore + mediaFit(item, env) + (seeds >= Number(env.MIN_SEEDERS ?? "5") ? 10 : 0));
 }
-function classOf(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord): RankedStream["streamClass"] {
-  if ((!isP2P(item) && health.cooldownUntil > Date.now()) || probe?.outcome === "FAIL") return "degraded";
-  if (isP2P(item)) return "p2p";
-  if (item.probePolicy === "trustedDirect" || probe?.outcome === "PASS") return "direct-primary";
-  return "direct-unknown";
+function classOf(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord,
+  provider: Awaited<ReturnType<typeof getProviderHealth>>, bufferTier: string, env: Env): RankedStream["streamClass"] {
+  if (!isP2P(item)) {
+    if (health.cooldownUntil > Date.now() || provider.cooldownUntil > Date.now() || probe?.outcome === "FAIL" ||
+      probe?.rangeDegraded || bufferTier === "risky") return "degraded";
+    if (probe?.outcome === "PASS") return "direct-primary";
+    return "direct-unknown";
+  }
+  return p2pScore(item, env) >= 55 ? "p2p" : "p2p-weak";
 }
 function badgeOf(item: NormalizedStream, probe: ProbeResult | undefined): string {
   if (probe?.outcome === "PASS") {
@@ -184,9 +204,13 @@ function badgeOf(item: NormalizedStream, probe: ProbeResult | undefined): string
   return item.probePolicy === "trustedDirect" ? "[Direct • resolver-verified]" : "[Direct • unverified]";
 }
 function compareRanked(a: RankedStream, b: RankedStream): number {
-  const order: Record<RankedStream["streamClass"], number> = { "direct-primary": 0, "direct-unknown": 1, p2p: 2, degraded: 3 };
-  return order[a.streamClass] - order[b.streamClass] || b.score - a.score || a.item.sourceOrder - b.item.sourceOrder || a.item.streamOrder - b.item.streamOrder || a.originalIndex - b.originalIndex;
+  const order: Record<RankedStream["streamClass"], number> = {
+    "direct-primary": 0, "direct-unknown": 1, p2p: 2, degraded: 3, "p2p-weak": 4
+  };
+  return order[a.streamClass] - order[b.streamClass] || b.score - a.score ||
+    a.item.sourceOrder - b.item.sourceOrder || a.item.streamOrder - b.item.streamOrder || a.originalIndex - b.originalIndex;
 }
+
 export function filterEligibleStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): NormalizedStream[] {
   const base = items.filter((item, index) => {
     const p2p = isP2P(item);
@@ -211,44 +235,74 @@ export function filterEligibleStreams(items: NormalizedStream[], probes: Map<num
 }
 export async function scoreStreams(items: NormalizedStream[], probes: Map<number, ProbeResult>, env: Env): Promise<RankedStream[]> {
   const eligible = filterEligibleStreams(items, probes, env);
-  const healthByHost = new Map<string, Promise<HostHealthRecord>>();
+  const hostPromises = new Map<string, Promise<HostHealthRecord>>();
+  const providerPromises = new Map<string, Promise<Awaited<ReturnType<typeof getProviderHealth>>>>();
   for (const item of eligible) {
-    if (isP2P(item) || !item.stream.url) continue;
-    try { const host = new URL(item.stream.url).hostname.toLowerCase(); if (!healthByHost.has(host) && healthByHost.size < 16) healthByHost.set(host, getHostHealth(env, host)); } catch { /* validated above */ }
+    if (isP2P(item)) continue;
+    if (item.stream.url) {
+      try {
+        const host = new URL(item.stream.url).hostname.toLowerCase();
+        if (!hostPromises.has(host) && hostPromises.size < 32) hostPromises.set(host, getHostHealth(env, host));
+      } catch { /* validated above */ }
+    }
+    if (!providerPromises.has(item.sourceId) && providerPromises.size < 32) providerPromises.set(item.sourceId, getProviderHealth(env, item.sourceId));
   }
-  const neutral: HostHealthRecord = { okCount: 0, failCount: 0, consecutiveFails: 0, emaTtfbMs: null, cooldownUntil: 0, updatedAt: 0 };
-  const health = new Map<string, HostHealthRecord>();
-  await Promise.all([...healthByHost].map(async ([host, p]) => health.set(host, await p)));
+  const neutralHost: HostHealthRecord = { okCount: 0, failCount: 0, consecutiveFails: 0, emaTtfbMs: null, emaSpeedMbps: null, cooldownUntil: 0, updatedAt: 0 };
+  const hostHealth = new Map<string, HostHealthRecord>();
+  const providerHealth = new Map<string, Awaited<ReturnType<typeof getProviderHealth>>>();
+  await Promise.all([
+    ...[...hostPromises].map(async ([key, value]) => hostHealth.set(key, await value)),
+    ...[...providerPromises].map(async ([key, value]) => providerHealth.set(key, await value))
+  ]);
   const ranked = eligible.map(item => {
     const originalIndex = items.indexOf(item), probe = probes.get(originalIndex);
-    let hostHealth = neutral;
+    let host = neutralHost;
     if (!isP2P(item) && item.stream.url) {
-      try { hostHealth = health.get(new URL(item.stream.url).hostname.toLowerCase()) ?? neutral; } catch { /* no-op */ }
+      try { host = hostHealth.get(new URL(item.stream.url).hostname.toLowerCase()) ?? neutralHost; } catch { /* validated */ }
     }
-    const streamClass = classOf(item, probe, hostHealth);
-    return { item, probe, score: Math.round((isP2P(item) ? p2pScore(item, env) : directScore(item, probe, hostHealth, env)) * 10) / 10,
-      streamClass, badge: badgeOf(item, probe), originalIndex } satisfies RankedStream;
-  }).filter(x => x.streamClass !== "degraded").sort(compareRanked);
+    const provider = providerHealth.get(item.sourceId) ?? {
+      providerId: item.sourceId, okCount: 0, failCount: 0, consecutiveFails: 0,
+      emaLatencyMs: null, emaDeliveredMbps: null, cooldownUntil: 0, halfOpenLeaseUntil: 0, updatedAt: 0
+    };
+    const measured = probe?.effectiveMbps ?? probe?.sustainedSpeedMbps ?? probe?.speedMbps;
+    const buffer = bufferAssessment(item, measured, probe?.supportsRanges, probe?.rangeDegraded);
+    const streamClass = classOf(item, probe, host, provider, buffer.tier, env);
+    const score = isP2P(item) ? p2pScore(item, env) : directScore(item, probe, host, provider, env);
+    return { item, probe, score: Math.round(score * 10) / 10, streamClass,
+      badge: badgeOf(item, probe), originalIndex } satisfies RankedStream;
+  }).sort(compareRanked);
+
+  // Edge-proxy penalty is applied only when an unproxied Direct is at least as fast.
+  for (const candidate of ranked) {
+    if (candidate.streamClass !== "direct-primary" || !candidate.item.stream.url) continue;
+    const url = candidate.item.stream.url.toLowerCase();
+    if (!/(?:edge[-.]proxy|workers\.dev|mediaflow|stremthru)/.test(url)) continue;
+    const speed = candidate.probe?.effectiveMbps ?? candidate.probe?.sustainedSpeedMbps ?? candidate.probe?.speedMbps ?? 0;
+    const hasEqualDirect = ranked.some(other => other !== candidate && other.streamClass === "direct-primary" &&
+      other.item.stream.url && !/(?:edge[-.]proxy|workers\.dev|mediaflow|stremthru)/.test(other.item.stream.url.toLowerCase()) &&
+      (other.probe?.effectiveMbps ?? other.probe?.sustainedSpeedMbps ?? other.probe?.speedMbps ?? 0) >= speed * 0.95);
+    if (hasEqualDirect) candidate.score = Math.max(0, Math.round((candidate.score - 3) * 10) / 10);
+  }
+  ranked.sort(compareRanked);
 
   const configuredPerBucket = Number(env.MAX_PER_PROVIDER_QUALITY ?? "1");
   const perBucket = Number.isFinite(configuredPerBucket) ? Math.max(1, Math.min(6, Math.floor(configuredPerBucket))) : 1;
   const selected = new Map<string, RankedStream>();
+  const counts = new Map<string, number>();
   for (const candidate of ranked) {
     const mode = isP2P(candidate.item) ? "p2p" : "direct";
     const key = `${mode}|${candidate.item.sourceId}|${qualityBucket(candidate.item)}`;
-    const count = [...selected.keys()].filter(k => k.startsWith(key + "|")).length;
-    if (count < perBucket) selected.set(`${key}|${count}`, candidate);
+    const count = counts.get(key) ?? 0;
+    if (count < perBucket) { selected.set(`${key}|${count}`, candidate); counts.set(key, count + 1); }
   }
   const output = [...selected.values()].sort(compareRanked);
-  // Attach same-release Direct mirrors without consuming extra Direct/P2P quality slots.
   for (const primary of output) {
     if (isP2P(primary.item)) continue;
     const key = releaseFingerprint(primary);
     if (!key) continue;
-    primary.mirrorUrls = ranked
-      .filter(candidate => candidate !== primary && !isP2P(candidate.item) &&
-        releaseFingerprint(candidate) === key && mirrorBucket(candidate) === mirrorBucket(primary) && candidate.item.stream.url &&
-        candidate.item.stream.url !== primary.item.stream.url)
+    primary.mirrorUrls = ranked.filter(candidate => candidate !== primary && !isP2P(candidate.item) &&
+      releaseFingerprint(candidate) === key && mirrorBucket(candidate) === mirrorBucket(primary) &&
+      candidate.item.stream.url && candidate.item.stream.url !== primary.item.stream.url)
       .map(candidate => candidate.item.stream.url!);
   }
   const max = Math.max(1, Math.min(12, Math.floor(Number(env.MAX_STREAMS ?? "6") || 6)));
