@@ -1,5 +1,5 @@
 import { getHostHealth } from "../services/hostHealth.ts";
-import { releaseFingerprint } from "./deduplication.ts";
+import { mirrorBucket, releaseFingerprint } from "./deduplication.ts";
 import type { Env } from "../config/env.ts";
 import type { HostHealthRecord, NormalizedStream, ProbeResult, RankedStream } from "./types.ts";
 
@@ -110,18 +110,19 @@ function bitrateMbps(item: NormalizedStream): number | null {
   const bytes = sizeBytes(item), runtime = runtimeSeconds(item);
   return bytes && runtime ? bytes * 8 / runtime / 1_000_000 : null;
 }
-export function bufferAssessment(item: NormalizedStream, speedMbps?: number): { ratio: number | null; label?: string; adjustment: number; requiredMbps: number | null } {
+export function bufferAssessment(item: NormalizedStream, speedMbps?: number, supportsRanges?: boolean, rangeDegraded?: boolean): { ratio: number | null; label?: string; tier: "smooth" | "playable" | "risky" | "unknown"; adjustment: number; requiredMbps: number | null } {
   const bytes = sizeBytes(item);
   if (!bytes || !Number.isFinite(speedMbps) || !speedMbps || speedMbps <= 0) {
-    return { ratio: null, adjustment: 0, requiredMbps: null };
+    const tier = rangeDegraded ? "risky" : "unknown";
+    return { ratio: null, tier, ...(tier === "risky" ? { label: "⚠️ Risky" } : {}), adjustment: tier === "risky" ? -8 : 0, requiredMbps: null };
   }
   const runtime = runtimeSeconds(item) ?? ((item.mediaType === "series" ? 45 : 120) * 60);
   const requiredMbps = bytes * 8 / runtime / 1_000_000;
-  if (!Number.isFinite(requiredMbps) || requiredMbps <= 0) return { ratio: null, adjustment: 0, requiredMbps: null };
+  if (!Number.isFinite(requiredMbps) || requiredMbps <= 0) return { ratio: null, tier: "unknown", adjustment: 0, requiredMbps: null };
   const ratio = speedMbps / requiredMbps;
-  if (ratio >= 1.5) return { ratio, label: "⚡ Smooth", adjustment: 12, requiredMbps };
-  if (ratio < 1) return { ratio, adjustment: -Math.min(24, (1 - ratio) * 24), requiredMbps };
-  return { ratio, adjustment: 0, requiredMbps };
+  if (rangeDegraded || ratio < 1.5) return { ratio, tier: "risky", label: "⚠️ Risky", adjustment: -Math.min(24, 8 + Math.max(0, 1.5 - ratio) * 16), requiredMbps };
+  if (ratio >= 2.5 && supportsRanges) return { ratio, tier: "smooth", label: "⚡ Smooth", adjustment: 14, requiredMbps };
+  return { ratio, tier: "playable", label: "✓ Playable", adjustment: 6, requiredMbps };
 }
 
 function mediaFit(item: NormalizedStream, env: Env): number {
@@ -155,9 +156,9 @@ function reliabilityScore(h: HostHealthRecord): number {
   return reliability + speedBonus;
 }
 function directScore(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord, env: Env): number {
-  const probeScore = probe?.outcome === "PASS" ? (probe.status === 206 ? 35 : 30) + Math.max(0, 12 - (probe.ttfbMs ?? 1200) / 150) + Math.min(10, (probe.sustainedSpeedMbps ?? probe.speedMbps ?? 0) / 5)
+  const probeScore = probe?.outcome === "PASS" ? (probe.supportsRanges ? 38 : 24) + Math.max(0, 12 - (probe.firstByteMs ?? probe.ttfbMs ?? 1200) / 150) + Math.min(12, (probe.effectiveMbps ?? probe.sustainedSpeedMbps ?? probe.speedMbps ?? 0) / 5)
     : item.probePolicy === "trustedDirect" ? 24 : 8;
-  const buffer = bufferAssessment(item, probe?.sustainedSpeedMbps ?? probe?.speedMbps);
+  const buffer = bufferAssessment(item, probe?.effectiveMbps ?? probe?.sustainedSpeedMbps ?? probe?.speedMbps, probe?.supportsRanges, probe?.rangeDegraded);
   return Math.min(100, reliabilityScore(health) + probeScore + mediaFit(item, env) + buffer.adjustment + (item.stream.url?.startsWith("https://") ? 8 : 0));
 }
 function p2pScore(item: NormalizedStream, env: Env): number {
@@ -172,7 +173,12 @@ function classOf(item: NormalizedStream, probe: ProbeResult | undefined, health:
   return "direct-unknown";
 }
 function badgeOf(item: NormalizedStream, probe: ProbeResult | undefined): string {
-  if (probe?.outcome === "PASS" && bufferAssessment(item, probe.sustainedSpeedMbps ?? probe.speedMbps).label) return "⚡ Smooth";
+  if (probe?.outcome === "PASS") {
+    const headroom = bufferAssessment(item, probe.effectiveMbps ?? probe.sustainedSpeedMbps ?? probe.speedMbps, probe.supportsRanges, probe.rangeDegraded);
+    if (headroom.tier === "smooth") return "⚡ Smooth";
+    if (headroom.tier === "playable") return "✓ Playable";
+    if (headroom.tier === "risky") return "⚠️ Risky";
+  }
   if (isP2P(item)) return `[P2P • ${Math.round(seedersOf(item) ?? 0)} seeds]`;
   if (probe?.outcome === "PASS") return `[HTTP ${probe.status ?? "OK"} • ${Math.round(probe.ttfbMs ?? 0)}ms${probe.speedMbps ? ` • ${probe.speedMbps.toFixed(1)}Mbps` : ""}]`;
   return item.probePolicy === "trustedDirect" ? "[Direct • resolver-verified]" : "[Direct • unverified]";
@@ -241,7 +247,7 @@ export async function scoreStreams(items: NormalizedStream[], probes: Map<number
     if (!key) continue;
     primary.mirrorUrls = ranked
       .filter(candidate => candidate !== primary && !isP2P(candidate.item) &&
-        releaseFingerprint(candidate) === key && candidate.item.stream.url &&
+        releaseFingerprint(candidate) === key && mirrorBucket(candidate) === mirrorBucket(primary) && candidate.item.stream.url &&
         candidate.item.stream.url !== primary.item.stream.url)
       .map(candidate => candidate.item.stream.url!);
   }

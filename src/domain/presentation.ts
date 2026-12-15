@@ -135,10 +135,12 @@ function formatDescription(entry: RankedStream, direct: boolean): { description:
   const transfer = [size, speed].filter(Boolean);
   if (transfer.length) lines.push(`📦 ${transfer.join(" ‧ ")}`);
   if (direct && entry.probe?.outcome === "PASS") {
-    const measuredSpeed = entry.probe.sustainedSpeedMbps ?? entry.probe.speedMbps;
+    const measuredSpeed = entry.probe.effectiveMbps ?? entry.probe.sustainedSpeedMbps ?? entry.probe.speedMbps;
     const measured = measuredSpeed ? ` • ${measuredSpeed.toFixed(1)} Mbps sustained` : "";
     lines.push(`🩺 HTTP ${entry.probe.status ?? "OK"} • ${Math.round(entry.probe.ttfbMs ?? 0)} ms TTFB${measured}`);
     if (entry.badge === "⚡ Smooth") lines.push("⚡ Smooth buffer headroom");
+    else if (entry.badge === "✓ Playable") lines.push("✓ Playable buffer headroom");
+    else if (entry.badge === "⚠️ Risky") lines.push("⚠️ Risky buffer headroom");
   }
   const rawRuntime = stream.runtimeSeconds ?? stream.durationSeconds ?? stream.runtime;
   let runtime = typeof rawRuntime === "number" && rawRuntime > 0 ? (rawRuntime > 1000 ? rawRuntime / 1000 : rawRuntime) : undefined;

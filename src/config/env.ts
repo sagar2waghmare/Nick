@@ -24,6 +24,7 @@ export interface Env {
   GLOBAL_BEST_ONLY?: string;
   RESOLVE_HMAC_SECRET?: string;
   HOST_HEALTH?: PersistentKvLike;
+  PROVIDER_HEALTH?: PersistentKvLike;
   RESOLVE_CACHE?: PersistentKvLike;
   PUBLIC_BASE_URL?: string;
   DIRECT_RESOLVER_ENABLED?: string;

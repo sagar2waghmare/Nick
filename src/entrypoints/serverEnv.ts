@@ -30,6 +30,7 @@ export function createServerEnv(source: NodeJS.ProcessEnv, store: PersistentKvLi
     EDGE_PROXY_HOSTS: source.EDGE_PROXY_HOSTS,
     EDGE_PROXY_MODE: source.EDGE_PROXY_MODE,
     HOST_HEALTH: store,
+    PROVIDER_HEALTH: store,
     RESOLVE_CACHE: store
   };
 }

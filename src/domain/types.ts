@@ -57,8 +57,16 @@ export interface ProbeResult {
   host: string;
   status?: number;
   ttfbMs?: number;
+  headerMs?: number;
+  firstByteMs?: number;
   speedMbps?: number;
   sustainedSpeedMbps?: number;
+  effectiveMbps?: number;
+  supportsRanges?: boolean;
+  rangeDegraded?: boolean;
+  confidence?: "high" | "medium" | "low";
+  finalUrl?: string;
+  headroom?: "smooth" | "playable" | "risky" | "unknown";
   reason?: string;
   checkedAt: number;
   contentType?: string;

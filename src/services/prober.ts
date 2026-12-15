@@ -1,6 +1,6 @@
 import { runWithConcurrency } from "../infra/concurrency.ts";
 import { getHostHealth, recordHostProbe } from "./hostHealth.ts";
-import { INITIAL_PROBE_RANGE_BYTES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS } from "../config/constants.ts";
+import { INITIAL_PROBE_RANGE_BYTES, INITIAL_SAMPLE_TIME_CAP_MS, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS } from "../config/constants.ts";
 import type { Env } from "../config/env.ts";
 import type { NormalizedStream, ProbeResult } from "../domain/types.ts";
 
@@ -8,7 +8,7 @@ const MAX_RANGE_BYTES = SECONDARY_PROBE_RANGE_BYTES;
 const INITIAL_RANGE_BYTES = INITIAL_PROBE_RANGE_BYTES;
 const DEFAULT_PROBE_CACHE_TTL_SECONDS = 15 * 60;
 const MAX_REDIRECT_HOPS = 2;
-const PROBE_CACHE_NAMESPACE = "v3:";
+const PROBE_CACHE_NAMESPACE = "v4:"
 const BLOCKED_HEADERS = new Set([
   "host", "connection", "content-length", "transfer-encoding",
   "range", "accept-encoding", "upgrade", "proxy-authorization",
@@ -121,15 +121,80 @@ function makeResult(
 }
 
 function isAllowedHttpUrl(value: URL): boolean {
-  return (value.protocol === "http:" || value.protocol === "https:") &&
-    !value.username && !value.password;
+  if ((value.protocol !== "http:" && value.protocol !== "https:") || value.username || value.password) return false;
+  const host = value.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local") || host.endsWith(".internal")) return false;
+  const octets = host.split(".").map(Number);
+  if (octets.length === 4 && octets.every(n => Number.isInteger(n) && n >= 0 && n <= 255)) {
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b! >= 16 && b! <= 31) || (a === 192 && b === 168) || (a === 100 && b! >= 64 && b! <= 127)) return false;
+  }
+  if (host === "::" || host === "::1" || host.startsWith("fc") || host.startsWith("fd") || /^fe[89ab]/i.test(host) || host.startsWith("::ffff:127.") || host.startsWith("::ffff:10.") || host.startsWith("::ffff:172.") || host.startsWith("::ffff:192.168.")) return false;
+  return true;
+}
+
+async function fetchWithSafeRedirects(url: URL, headers: Headers, signal: AbortSignal): Promise<{ response: Response; finalUrl: URL }> {
+  let current = new URL(url);
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
+    if (!isAllowedHttpUrl(current)) throw new Error("Probe target or redirect rejected by SSRF policy");
+    const response = await fetch(current.toString(), { method: "GET", headers, redirect: "manual", signal });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return { response, finalUrl: current };
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => {});
+    if (!location || hop === MAX_REDIRECT_HOPS) throw new Error("Probe redirect limit or missing Location");
+    let next: URL;
+    try { next = new URL(location, current); } catch { throw new Error("Invalid probe redirect Location"); }
+    if (!isAllowedHttpUrl(next)) throw new Error("Probe redirect rejected by SSRF policy");
+    if (next.origin !== current.origin) {
+      headers.delete("authorization"); headers.delete("cookie"); headers.delete("proxy-authorization");
+    }
+    current = next;
+  }
+  throw new Error("Probe redirect limit reached");
+}
+
+interface SampleResult { received: number; elapsedMs: number; firstByteMs?: number; firstBytes: Uint8Array; timedOut: boolean; }
+async function readBoundedSample(body: ReadableStream<Uint8Array>, maxBytes: number, timeCapMs: number, requestStarted: number): Promise<SampleResult> {
+  const reader = body.getReader();
+  const started = Date.now();
+  let received = 0;
+  let firstByteMs: number | undefined;
+  let firstBytes = new Uint8Array();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ timeout: true }>(resolve => { timer = setTimeout(() => resolve({ timeout: true }), timeCapMs); });
+  try {
+    while (received < maxBytes) {
+      const next = await Promise.race([reader.read(), timeout]);
+      if ("timeout" in next) { timedOut = true; break; }
+      if (next.done) break;
+      const chunk = next.value ?? new Uint8Array();
+      if (!chunk.length) continue;
+      if (firstByteMs === undefined) firstByteMs = Date.now() - requestStarted;
+      const take = chunk.subarray(0, Math.min(chunk.byteLength, maxBytes - received));
+      if (firstBytes.length < 512) {
+        const merged = new Uint8Array(Math.min(512, firstBytes.length + take.length));
+        merged.set(firstBytes); merged.set(take.subarray(0, merged.length - firstBytes.length), firstBytes.length); firstBytes = merged;
+      }
+      received += take.byteLength;
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return { received, elapsedMs: Math.max(1, Date.now() - started), firstByteMs, firstBytes, timedOut };
+}
+
+function flattenableFinalUrl(url: URL, original: URL): boolean {
+  if (url.protocol !== "https:" || !isAllowedHttpUrl(url) || url.toString() === original.toString()) return false;
+  const volatile = /^(?:exp|expires|expiry|token|sig|signature|auth|key|policy|credential|x-amz-.+|awsaccesskeyid|googleaccessid)$/i;
+  for (const key of url.searchParams.keys()) if (volatile.test(key)) return false;
+  return true;
 }
 
 async function secondaryRangeProbe(
-  url: URL,
-  baseHeaders: Headers,
-  totalBytes: number,
-  globalSignal: AbortSignal
+  url: URL, baseHeaders: Headers, totalBytes: number, globalSignal: AbortSignal
 ): Promise<{ speedMbps?: number; outcome?: "FAIL" | "UNKNOWN"; reason?: string }> {
   const offset = Math.floor(totalBytes * SECONDARY_PROBE_OFFSET);
   const expected = Math.min(MAX_RANGE_BYTES, totalBytes - offset);
@@ -143,34 +208,19 @@ async function secondaryRangeProbe(
   const started = Date.now();
   let response: Response | undefined;
   try {
-    response = await fetch(url.toString(), { method: "GET", headers, redirect: "follow", signal: controller.signal });
-    if (response.status === 404 || response.status === 416) {
-      return { outcome: "FAIL", reason: `Secondary range HTTP ${response.status}` };
-    }
-    if (response.status !== 206 || !response.body) {
-      return { outcome: "UNKNOWN", reason: `Secondary range inconclusive HTTP ${response.status}` };
-    }
+    const fetched = await fetchWithSafeRedirects(url, headers, controller.signal);
+    response = fetched.response;
+    if (response.status === 404 || response.status === 416) return { outcome: "FAIL", reason: `Secondary range HTTP ${response.status}` };
+    if ([429, 500, 502, 503, 504].includes(response.status)) return { outcome: "UNKNOWN", reason: `Secondary range temporarily throttled HTTP ${response.status}` };
+    if (response.status !== 206 || !response.body) return { outcome: "FAIL", reason: `Secondary range requires HTTP 206, received ${response.status}` };
     const contentRange = response.headers.get("content-range");
     const match = contentRange?.match(/^bytes\s+(\d+)-(\d+)\/(\d+)$/i);
-    if (!match || Number(match[1]) !== offset || Number(match[2]) !== offset + expected - 1 || Number(match[3]) !== totalBytes) {
-      return { outcome: "FAIL", reason: "Secondary Content-Range missing or mismatched" };
-    }
-    const reader = response.body.getReader();
-    let received = 0;
-    try {
-      while (received < expected) {
-        const part = await reader.read();
-        if (part.done) break;
-        received += part.value?.byteLength ?? 0;
-      }
-    } finally { reader.releaseLock(); }
-    if (received < expected) return { outcome: "FAIL", reason: "Truncated secondary range response" };
-    const elapsed = Math.max(1, Date.now() - started);
-    return { speedMbps: received * 8 / elapsed / 1000 };
-  } catch {
-    // The initial 206 + media signature already established playability. A
-    // secondary sample is advisory, so timeout/abort/network errors must not
-    // discard an otherwise playable stream.
+    if (!match || Number(match[1]) !== offset || Number(match[2]) !== offset + expected - 1 || Number(match[3]) !== totalBytes) return { outcome: "FAIL", reason: "Secondary Content-Range missing or mismatched" };
+    const sample = await readBoundedSample(response.body, expected, SECONDARY_PROBE_TIMEOUT_MS, started);
+    if (sample.received !== expected) return { outcome: "FAIL", reason: "Truncated secondary range response" };
+    return { speedMbps: sample.received * 8 / sample.elapsedMs / 1000 };
+  } catch (error) {
+    if (error instanceof Error && /SSRF policy/.test(error.message)) return { outcome: "FAIL", reason: "Secondary redirect rejected by SSRF policy" };
     return { outcome: "UNKNOWN", reason: "Secondary range timeout, abort, or network failure" };
   } finally {
     clearTimeout(timeout);
@@ -179,16 +229,9 @@ async function secondaryRangeProbe(
   }
 }
 
-async function probeOne(
-  item: NormalizedStream,
-  originalHost: string,
-  signal: AbortSignal
-): Promise<ProbeResult> {
+async function probeOne(item: NormalizedStream, originalHost: string, signal: AbortSignal): Promise<ProbeResult> {
   const originalUrl = item.stream.url;
-  if (!originalUrl || signal.aborted) {
-    return makeResult("UNKNOWN", originalHost, { reason: "Aborted or missing URL" });
-  }
-
+  if (!originalUrl || signal.aborted) return makeResult("UNKNOWN", originalHost, { reason: "Aborted or missing URL" });
   const controller = new AbortController();
   const abortGlobal = () => controller.abort("Global request aborted");
   signal.addEventListener("abort", abortGlobal, { once: true });
@@ -196,163 +239,58 @@ async function probeOne(
   const started = Date.now();
   let response: Response | undefined;
   let magicByteCheck: ProbeResult["magicByteCheck"] = "NOT_APPLICABLE";
-
   try {
-    let currentUrl = new URL(originalUrl);
-    if (!isAllowedHttpUrl(currentUrl)) {
-      return makeResult("UNKNOWN", originalHost, { reason: "Unsupported URL scheme" });
-    }
-
+    const original = new URL(originalUrl);
+    if (!isAllowedHttpUrl(original)) return makeResult("UNKNOWN", originalHost, { reason: "Unsupported or private URL target" });
     const headers = requestHeaders(item);
-
-    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop += 1) {
-      response = await fetch(currentUrl.toString(), {
-        method: "GET",
-        headers,
-        redirect: "manual",
-        signal: controller.signal
-      });
-
-      const status = response.status;
-      const ttfbMs = Date.now() - started;
-      const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
-      const initialContentRange = response.headers.get("content-range");
-      const initialRange = initialContentRange?.match(/^bytes\s+0-(\d+)\/(\d+)$/i);
-      // Only the server's actual 206 Content-Range total is authoritative.
-      // Upstream size metadata may be rounded or stale and must never set offsets.
-      const actualTotal = status === 206 && initialRange && Number.isSafeInteger(Number(initialRange[2]))
-        && Number(initialRange[2]) > Number(initialRange[1])
-        ? Number(initialRange[2]) : undefined;
-
-      if ([403, 404, 410].includes(status) || status >= 500) {
-        return makeResult("FAIL", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", reason: `HTTP ${status}`
-        });
-      }
-
-      if ([301, 302, 303, 307, 308].includes(status)) {
-        const location = response.headers.get("location");
-        await response.body?.cancel().catch(() => {});
-        response = undefined;
-
-        if (!location || hop === MAX_REDIRECT_HOPS) {
-          return makeResult("UNKNOWN", originalHost, {
-            status, ttfbMs, reason: "Redirect limit or missing Location"
-          });
-        }
-
-        let nextUrl: URL;
-        try {
-          nextUrl = new URL(location, currentUrl);
-        } catch {
-          return makeResult("UNKNOWN", originalHost, {
-            status, ttfbMs, reason: "Invalid redirect Location"
-          });
-        }
-
-        if (!isAllowedHttpUrl(nextUrl)) {
-          return makeResult("UNKNOWN", originalHost, {
-            status, ttfbMs, reason: "Redirect to disallowed URL scheme"
-          });
-        }
-
-        if (nextUrl.hostname !== currentUrl.hostname) {
-          headers.delete("authorization");
-          headers.delete("cookie");
-          headers.delete("proxy-authorization");
-        }
-
-        currentUrl = nextUrl;
-        continue;
-      }
-
-      if (contentType.includes("text/html") || contentType.includes("text/plain")) {
-        return makeResult("FAIL", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", magicByteCheck: "NOT_APPLICABLE", reason: "Text error response"
-        });
-      }
-
-      if (contentType.includes("application/json")) {
-        return makeResult("UNKNOWN", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", magicByteCheck: "NOT_APPLICABLE", reason: "JSON response is not a media stream"
-        });
-      }
-
-      if (status !== 206 && status !== 200) {
-        return makeResult("UNKNOWN", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", reason: `Inconclusive HTTP ${status}`
-        });
-      }
-
-      const binaryType = contentType.includes("application/octet-stream") || contentType.includes("binary/octet-stream");
-      const mediaType = contentType.startsWith("video/") || contentType.startsWith("audio/") ||
-        contentType.includes("application/x-matroska") || contentType.includes("application/mp4");
-      if (!mediaType && !binaryType) {
-        return makeResult("UNKNOWN", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", reason: "Unrecognized media Content-Type"
-        });
-      }
-
-      if (!response.body) {
-        return makeResult("UNKNOWN", originalHost, {
-          status, ttfbMs, contentType, probeState: "PROBED", reason: "Empty response body"
-        });
-      }
-
-      const reader = response.body.getReader();
-      let received = 0;
-      const transferStarted = Date.now();
-      try {
-        const part = await reader.read();
-        const firstBytes = part.done ? new Uint8Array() : (part.value ?? new Uint8Array());
-        received = Math.min(firstBytes.byteLength, INITIAL_RANGE_BYTES);
-        magicByteCheck = hasMediaMagic(firstBytes) ? "PASS" : "NOT_APPLICABLE";
-        if (looksLikeTextPayload(firstBytes)) {
-          await response.body?.cancel().catch(() => {});
-          response = undefined;
-          return makeResult("FAIL", originalHost, { status, ttfbMs, contentType, probeState: "PROBED", magicByteCheck: "FAIL", reason: "Text/HTML payload masquerading as media" });
-        }
-        if (binaryType && !hasMediaMagic(firstBytes) && !isVideoExtension(currentUrl.toString())) {
-          await response.body?.cancel().catch(() => {});
-          response = undefined;
-          return makeResult("UNKNOWN", originalHost, { status, ttfbMs, contentType, probeState: "PROBED", magicByteCheck: "FAIL", reason: "Binary response lacks media signature and video URL extension" });
-        }
-      } finally {
-        reader.releaseLock();
-      }
-      const transferMs = Math.max(1, Date.now() - transferStarted);
-      const speedMbps = received > 0 ? received * 8 / transferMs / 1000 : undefined;
-      await response.body?.cancel().catch(() => {});
-      response = undefined;
-
-      if (received <= 0) {
-        return makeResult("UNKNOWN", originalHost, {
-          status, ttfbMs, reason: "Empty first media chunk"
-        });
-      }
-
-      let sustainedSpeedMbps = speedMbps;
-      if (actualTotal && actualTotal > INITIAL_RANGE_BYTES + 1024) {
-        const secondary = await secondaryRangeProbe(currentUrl, headers, actualTotal, controller.signal);
-        if (secondary.outcome === "FAIL") {
-          return makeResult("FAIL", originalHost, { status, ttfbMs, contentType, probeState: "PROBED", magicByteCheck, reason: secondary.reason });
-        }
-        if (secondary.speedMbps && speedMbps) sustainedSpeedMbps = Math.min(speedMbps, secondary.speedMbps);
-      }
-      return makeResult("PASS", originalHost, { status, ttfbMs, speedMbps, sustainedSpeedMbps, contentType, probeState: "PROBED", magicByteCheck });
+    const fetched = await fetchWithSafeRedirects(original, headers, controller.signal);
+    response = fetched.response;
+    const headerMs = Date.now() - started;
+    const status = response.status;
+    const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if ([403, 404, 410].includes(status) || status >= 500) return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: `HTTP ${status}` });
+    if (contentType.includes("text/html") || contentType.includes("text/plain")) return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: "Text error response" });
+    if (contentType.includes("application/json")) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: "JSON response is not a media stream" });
+    if (status !== 206 && status !== 200) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: `Inconclusive HTTP ${status}` });
+    const contentRange = response.headers.get("content-range");
+    const rangeMatch = contentRange?.match(/^bytes\s+0-(\d+)\/(\d+)$/i);
+    const validContentRange = status === 206 && Boolean(rangeMatch) && Number(rangeMatch![2]) > Number(rangeMatch![1]);
+    const acceptsRanges = /\bbytes\b/i.test(response.headers.get("accept-ranges") ?? "");
+    const supportsRanges = status === 206 && (validContentRange || acceptsRanges);
+    const rangeDegraded = !supportsRanges;
+    const actualTotal = validContentRange && Number.isSafeInteger(Number(rangeMatch![2])) ? Number(rangeMatch![2]) : undefined;
+    const binaryType = contentType.includes("application/octet-stream") || contentType.includes("binary/octet-stream");
+    const mediaType = contentType.startsWith("video/") || contentType.startsWith("audio/") || contentType.includes("application/x-matroska") || contentType.includes("application/mp4");
+    if (!mediaType && !binaryType) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", reason: "Unrecognized media Content-Type" });
+    if (!response.body) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", reason: "Empty response body" });
+    const sample = await readBoundedSample(response.body, INITIAL_RANGE_BYTES, INITIAL_SAMPLE_TIME_CAP_MS, started);
+    response = undefined;
+    magicByteCheck = hasMediaMagic(sample.firstBytes) ? "PASS" : "NOT_APPLICABLE";
+    if (looksLikeTextPayload(sample.firstBytes)) return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: sample.firstByteMs ?? headerMs, firstByteMs: sample.firstByteMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", magicByteCheck: "FAIL", reason: "Text/HTML payload masquerading as media" });
+    if (binaryType && !hasMediaMagic(sample.firstBytes) && !isVideoExtension(fetched.finalUrl.toString())) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: sample.firstByteMs ?? headerMs, firstByteMs: sample.firstByteMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", magicByteCheck: "FAIL", reason: "Binary response lacks media signature and video URL extension" });
+    if (sample.received <= 0 || sample.firstByteMs === undefined) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", reason: "No media body byte received" });
+    const sustainedMbps = sample.received * 8 / sample.elapsedMs / 1000;
+    let effectiveMbps = sustainedMbps;
+    let confidence: ProbeResult["confidence"] = sample.received >= INITIAL_RANGE_BYTES ? "medium" : "low";
+    let reason: string | undefined;
+    if (actualTotal && actualTotal > INITIAL_RANGE_BYTES + 1024 && !rangeDegraded) {
+      const secondary = await secondaryRangeProbe(fetched.finalUrl, headers, actualTotal, controller.signal);
+      if (secondary.outcome === "FAIL") return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: sample.firstByteMs, firstByteMs: sample.firstByteMs, contentType, supportsRanges, rangeDegraded, probeState: "PROBED", magicByteCheck, reason: secondary.reason });
+      if (secondary.speedMbps && secondary.speedMbps > 0) {
+        effectiveMbps = Math.min(sustainedMbps, secondary.speedMbps);
+        confidence = sample.received >= INITIAL_RANGE_BYTES ? "high" : "medium";
+      } else { confidence = "low"; reason = secondary.reason; }
     }
-
-    return makeResult("UNKNOWN", originalHost, { reason: "Redirect limit reached" });
+    const finalUrl = flattenableFinalUrl(fetched.finalUrl, original) ? fetched.finalUrl.toString() : undefined;
+    return makeResult("PASS", originalHost, { status, headerMs, ttfbMs: sample.firstByteMs, firstByteMs: sample.firstByteMs,
+      speedMbps: sustainedMbps, sustainedSpeedMbps: sustainedMbps, effectiveMbps, supportsRanges, rangeDegraded,
+      confidence, finalUrl, contentType, probeState: "PROBED", magicByteCheck, reason });
   } catch (error) {
-    return makeResult("UNKNOWN", originalHost, { probeState: "PROBED",
-      reason: controller.signal.aborted
-        ? "Probe timeout or global abort"
-        : error instanceof Error ? error.message : "Probe failed"
-    });
+    return makeResult("UNKNOWN", originalHost, { probeState: "PROBED", reason: controller.signal.aborted ? "Probe timeout or global abort" : error instanceof Error ? error.message : "Probe failed" });
   } finally {
     clearTimeout(timeout);
     signal.removeEventListener("abort", abortGlobal);
-    if (response?.body) await response.body.cancel().catch(() => {});
+    await response?.body?.cancel().catch(() => {});
   }
 }
 

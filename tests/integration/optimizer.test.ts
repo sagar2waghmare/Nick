@@ -15,6 +15,8 @@ import { getFailoverTokenTtlSeconds } from "../../src/config/env.ts";
 import { createServerEnv } from "../../src/entrypoints/serverEnv.ts";
 
 import { installKeepAlivePool } from "../../src/infra/keepAlive.ts";
+import { AdaptiveRequestBudget } from "../../src/infra/requestBudget.ts";
+import { acquireProviderPermit, clearProviderHealthForTests, getProviderHealth, PROVIDER_COOLDOWN_MS, recordProviderPerformance, recordProviderResult } from "../../src/services/providerHealth.ts";
 import { safeResolverTarget, signResolverTarget } from "../../src/services/resolver.ts";
 import { extractDirectR2Url, isHubCloudLanding, resolveHubCloudDirect } from "../../src/services/hubcloudResolver.ts";
 import { JsonTtlStore } from "../../src/infra/persistentStore.ts";
@@ -86,7 +88,7 @@ test("health endpoint responds with no-store and CORS headers", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.0", hosts: [] });
+  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.0", hosts: [], providers: [] });
 });
 
 test("encoded episode ID routes and unsupported types reject", async () => {
@@ -242,7 +244,7 @@ test("probe cache avoids repeat fetches and records a bounded transfer estimate"
     assert.ok((first.get(0)?.speedMbps ?? 0) > 0);
     assert.equal(second.get(0)?.outcome, "PASS");
     assert.equal(calls, 1);
-    assert.ok(mock.writes[0]?.key.startsWith("probe:v3:"));
+    assert.ok(mock.writes[0]?.key.startsWith("probe:v4:"));
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -588,9 +590,9 @@ test("root diagnostic exposes adapter policy and safe KV/config status only", as
   const env: Env = { UPSTREAMS_JSON: JSON.stringify([source({ id: "safe-id", probePolicy: "probe" })]), EXCLUDE_KEYWORDS: "cam, sample", LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5", MAX_PER_PROVIDER_QUALITY: "1", GLOBAL_BEST_ONLY: "false" };
   const response = await app.fetch(new Request("https://addon.example/"), env);
   const body = await response.json() as any;
-  assert.equal(body.phase, 1);
+  assert.equal(body.phase, 2);
   assert.equal(body.probePolicy.secondaryTimeoutMs, 1400);
-  assert.equal(body.probePolicy.rangeBytes, 131072);
+  assert.equal(body.probePolicy.rangeBytes, 262144);
   assert.equal(body.filters.maxPerProviderQuality, 1);
   assert.equal(body.adapters[0].id, "safe-id");
   assert.equal(body.adapters[0].probePolicy, "probe");
@@ -924,6 +926,32 @@ test("output supports six Direct/P2P tier slots, Direct precedes P2P, and one it
 });
 
 
+test("Direct mirror merging requires matching release, quality, codec and size buckets", () => {
+  const make = (url: string, name: string, sizeBytes: number, score: number): any => ({
+    item: item(url, { sourceId: url, probePolicy: "probe", stream: { url, name, filename: "The.Movie.2026.1080p.WEB-DL.Hindi.mkv", sizeBytes } }),
+    score, streamClass: "direct-primary", badge: "test", originalIndex: score
+  });
+  const primary = make("https://mirror-a.example/movie.mkv", "Hindi 1080p WEB-DL x265", 2 * 1024 ** 3, 90);
+  const compatible = make("https://mirror-b.example/movie.mkv", "Hindi 1080p WEB-DL HEVC", 2.5 * 1024 ** 3, 80);
+  const differentCodec = make("https://mirror-c.example/movie.mkv", "Hindi 1080p WEB-DL x264", 2 * 1024 ** 3, 70);
+  const differentSize = make("https://mirror-d.example/movie.mkv", "Hindi 1080p WEB-DL x265", 10 * 1024 ** 3, 60);
+  const result = deduplicateRankedStreams([primary, compatible, differentCodec, differentSize]);
+  assert.equal(result.length, 3);
+  assert.deepEqual(result[0].mirrorUrls, ["https://mirror-b.example/movie.mkv"]);
+  assert.equal(result[1].item.stream.url, "https://mirror-c.example/movie.mkv");
+  assert.equal(result[2].item.stream.url, "https://mirror-d.example/movie.mkv");
+});
+
+test("shared adaptive request budget reserves probe time while releasing unused time immediately", () => {
+  const budget = new AdaptiveRequestBudget(1_000, 4_500, 2_200, 1_800);
+  assert.equal(budget.deadlineAt, 5_500);
+  assert.equal(budget.upstreamTimeoutMs(1_000), 2_200);
+  assert.equal(budget.upstreamTimeoutMs(3_000), 700);
+  assert.equal(budget.remainingMs(3_000), 2_500);
+  assert.equal(budget.canProbe(1_800, 3_000), true);
+  assert.equal(budget.canProbe(1_800, 4_000), false);
+});
+
 test("ranked dedupe keeps fastest Direct and one P2P backup for identical filenames", async () => {
   const entries = [
     item("https://slow.example/movie.mkv", { sourceId: "hdhub", probePolicy: "probe", stream: { url: "https://slow.example/movie.mkv", name: "Hindi 1080p WEB-DL", filename: "Film.2026.1080p.WEB-DL.Hindi.mkv" } }),
@@ -1003,19 +1031,29 @@ test("opt-in diagnostic stdout traces Direct candidates without exposing signed 
 });
 
 
+test("bitrate headroom classifies smooth, playable, risky and unknown with range compliance", () => {
+  const movie = item("https://buffer.example/movie.mkv", { mediaType: "movie", stream: { sizeBytes: 1024 ** 3 } });
+  assert.equal(bufferAssessment(movie, 4, true, false).tier, "smooth");
+  assert.equal(bufferAssessment(movie, 2.4, true, false).tier, "playable");
+  assert.equal(bufferAssessment(movie, 1, true, false).tier, "risky");
+  assert.equal(bufferAssessment(movie, 10, false, true).tier, "risky");
+  assert.equal(bufferAssessment(item("https://buffer.example/unknown.mkv"), 10, true, false).tier, "unknown");
+});
+
 test("buffer scoring uses 120-minute movie and 45-minute episode defaults, rewards 1.5x, penalizes below 1x, and skips unknown sizes", () => {
   const movie = item("https://buffer.example/movie.mkv", { mediaType: "movie", stream: { sizeBytes: 1024 ** 3 } });
-  const movieFast = bufferAssessment(movie, 2);
-  assert.ok((movieFast.ratio ?? 0) >= 1.5);
+  const movieFast = bufferAssessment(movie, 4, true, false);
+  assert.ok((movieFast.ratio ?? 0) >= 2.5);
+  assert.equal(movieFast.tier, "smooth");
   assert.equal(movieFast.label, "⚡ Smooth");
-  assert.equal(movieFast.adjustment, 12);
-  const movieSlow = bufferAssessment(movie, 0.5);
+  assert.equal(movieFast.adjustment, 14);
+  const movieSlow = bufferAssessment(movie, 0.5, true, false);
   assert.ok((movieSlow.ratio ?? 1) < 1);
   assert.ok(movieSlow.adjustment < 0);
   const episode = item("https://buffer.example/episode.mkv", { mediaType: "series", stream: { sizeBytes: 1024 ** 3 } });
-  assert.ok((bufferAssessment(episode, 5).ratio ?? 0) >= 1.5);
+  assert.ok((bufferAssessment(episode, 5, true, false).ratio ?? 0) >= 1.5);
   const unknown = bufferAssessment(item("https://buffer.example/unknown.mkv"), 0.01);
-  assert.deepEqual(unknown, { ratio: null, adjustment: 0, requiredMbps: null });
+  assert.deepEqual(unknown, { ratio: null, tier: "unknown", adjustment: 0, requiredMbps: null });
 });
 
 test("buffer rank boost selects smooth Direct over a slow remux in the same release slot", async () => {
@@ -1023,8 +1061,8 @@ test("buffer rank boost selects smooth Direct over a slow remux in the same rele
   const slow = item("https://slow.example/movie.mkv", { probePolicy: "probe", stream: { sizeBytes: 1024 ** 3, filename, name: "Hindi 1080p Remux WEB-DL" } });
   const fast = item("https://fast.example/movie.mkv", { probePolicy: "probe", stream: { sizeBytes: 1024 ** 3, filename, name: "Hindi 1080p WEB-DL" } });
   const probes = new Map([
-    [0, { outcome: "PASS", host: "slow.example", status: 206, ttfbMs: 100, speedMbps: 0.2, sustainedSpeedMbps: 0.2, checkedAt: Date.now() } as const],
-    [1, { outcome: "PASS", host: "fast.example", status: 206, ttfbMs: 100, speedMbps: 20, sustainedSpeedMbps: 20, checkedAt: Date.now() } as const]
+    [0, { outcome: "PASS", host: "slow.example", status: 206, ttfbMs: 100, speedMbps: 0.2, sustainedSpeedMbps: 0.2, effectiveMbps: 0.2, supportsRanges: true, rangeDegraded: false, checkedAt: Date.now() } as const],
+    [1, { outcome: "PASS", host: "fast.example", status: 206, ttfbMs: 100, speedMbps: 20, sustainedSpeedMbps: 20, effectiveMbps: 20, supportsRanges: true, rangeDegraded: false, checkedAt: Date.now() } as const]
   ]);
   const ranked = await scoreStreams([slow, fast], probes, { LANGUAGE_FILTER: "hindi" });
   assert.equal(ranked[0]?.item.stream.url, "https://fast.example/movie.mkv");
@@ -1033,23 +1071,23 @@ test("buffer rank boost selects smooth Direct over a slow remux in the same rele
   assert.match(formatRankedStream(ranked[0]!).description ?? "", /Smooth buffer headroom/);
 });
 
-test("dual-offset probe samples bytes 0-128KB and a 64KB range at 40 percent; uses slower sustained speed", async () => {
+test("dual-offset probe samples bytes 0-256KB and a 64KB range at 40 percent; uses slower sustained speed", async () => {
   const originalFetch = globalThis.fetch;
   const ranges: string[] = [];
   globalThis.fetch = async (_input, init) => {
     const range = new Headers(init?.headers).get("Range") ?? "";
     ranges.push(range);
-    if (range === "bytes=0-131071") {
-      const bytes = new Uint8Array(131072);
+    if (range === "bytes=0-262143") {
+      const bytes = new Uint8Array(262144);
       bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
     }
     return new Response(new Uint8Array(65536), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 400000-465535/1000000" } });
   };
   try {
     const result = await probeStreams([item("https://range.example/video.mp4", { probePolicy: "probe", stream: { sizeBytes: 1_000_000 } })], {}, new AbortController().signal);
     assert.equal(result.get(0)?.outcome, "PASS");
-    assert.deepEqual(ranges, ["bytes=0-131071", "bytes=400000-465535"]);
+    assert.deepEqual(ranges, ["bytes=0-262143", "bytes=400000-465535"]);
     assert.ok((result.get(0)?.sustainedSpeedMbps ?? Infinity) <= (result.get(0)?.speedMbps ?? 0));
   } finally { globalThis.fetch = originalFetch; }
 });
@@ -1059,7 +1097,7 @@ test("dual-offset probe softly falls back on secondary throttling but rejects tr
   try {
     globalThis.fetch = async (_input, init) => {
       const range = new Headers(init?.headers).get("Range");
-      if (range === "bytes=0-131071") return new Response(new Uint8Array(131072), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+      if (range === "bytes=0-262143") return new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
       return new Response("throttled", { status: 429 });
     };
     let result = await probeStreams([item("https://range.example/throttle.mp4", { probePolicy: "probe", stream: { sizeBytes: 1_000_000 } })], {}, new AbortController().signal);
@@ -1068,7 +1106,7 @@ test("dual-offset probe softly falls back on secondary throttling but rejects tr
 
     globalThis.fetch = async (_input, init) => {
       const range = new Headers(init?.headers).get("Range");
-      if (range === "bytes=0-131071") return new Response(new Uint8Array(131072), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+      if (range === "bytes=0-262143") return new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
       return new Response(new Uint8Array(100), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 400000-465535/1000000" } });
     };
     result = await probeStreams([item("https://range.example/truncated.mp4", { probePolicy: "probe", stream: { sizeBytes: 1_000_000 } })], {}, new AbortController().signal);
@@ -1086,17 +1124,17 @@ test("dual-offset probe derives 40-percent offset from actual Content-Range tota
   globalThis.fetch = async (_input, init) => {
     const range = new Headers(init?.headers).get("Range") ?? "";
     ranges.push(range);
-    if (range === "bytes=0-131071") {
-      const bytes = new Uint8Array(131072);
+    if (range === "bytes=0-262143") {
+      const bytes = new Uint8Array(262144);
       bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-131071/${actualTotal}` } });
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-262143/${actualTotal}` } });
     }
     return new Response(new Uint8Array(65536), { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes ${expectedOffset}-${expectedOffset + 65535}/${actualTotal}` } });
   };
   try {
     const result = await probeStreams([item("https://range.example/metadata-mismatch.mp4", { probePolicy: "probe", stream: { sizeBytes: metadataTotal } })], {}, new AbortController().signal);
     assert.equal(result.get(0)?.outcome, "PASS");
-    assert.deepEqual(ranges, ["bytes=0-131071", `bytes=${expectedOffset}-${expectedOffset + 65535}`]);
+    assert.deepEqual(ranges, ["bytes=0-262143", `bytes=${expectedOffset}-${expectedOffset + 65535}`]);
   } finally { globalThis.fetch = originalFetch; }
 });
 
@@ -1105,26 +1143,26 @@ test("dual-offset probe hard-fails mismatched totals, 416 and truncated secondar
   const actualTotal = 1_000_000;
   const offset = Math.floor(actualTotal * 0.4);
   const initial = () => {
-    const bytes = new Uint8Array(131072);
+    const bytes = new Uint8Array(262144);
     bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-    return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-131071/${actualTotal}` } });
+    return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes 0-262143/${actualTotal}` } });
   };
   try {
-    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-131071"
+    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-262143"
       ? initial()
       : new Response(new Uint8Array(65536), { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes ${offset}-${offset + 65535}/${actualTotal + 1}` } });
     let result = await probeStreams([item("https://range.example/mismatched-total.mp4", { probePolicy: "probe" })], {}, new AbortController().signal);
     assert.equal(result.get(0)?.outcome, "FAIL");
     assert.match(result.get(0)?.reason ?? "", /content-range.*mismatched/i);
 
-    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-131071"
+    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-262143"
       ? initial()
       : new Response("range unavailable", { status: 416 });
     result = await probeStreams([item("https://range.example/416.mp4", { probePolicy: "probe" })], {}, new AbortController().signal);
     assert.equal(result.get(0)?.outcome, "FAIL");
     assert.match(result.get(0)?.reason ?? "", /http 416/i);
 
-    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-131071"
+    globalThis.fetch = async (_input, init) => new Headers(init?.headers).get("Range") === "bytes=0-262143"
       ? initial()
       : new Response(new Uint8Array(100), { status: 206, headers: { "content-type": "video/mp4", "content-range": `bytes ${offset}-${offset + 65535}/${actualTotal}` } });
     result = await probeStreams([item("https://range.example/truncated.mp4", { probePolicy: "probe" })], {}, new AbortController().signal);
@@ -1138,10 +1176,10 @@ test("dual-offset probe keeps initial passing candidate eligible when secondary 
   let secondaryAborted = false;
   globalThis.fetch = async (_input, init) => {
     const range = new Headers(init?.headers).get("Range");
-    if (range === "bytes=0-131071") {
-      const bytes = new Uint8Array(131072);
+    if (range === "bytes=0-262143") {
+      const bytes = new Uint8Array(262144);
       bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
     }
     return new Promise((_resolve, reject) => {
       (init?.signal as AbortSignal).addEventListener("abort", () => { secondaryAborted = true; reject(new Error("aborted")); }, { once: true });
@@ -1170,11 +1208,181 @@ test("Node server environment mapping forwards every advanced configured binding
   assert.equal(env.EDGE_PROXY_SECRET, "server-env-edge-secret-test-value");
   assert.equal(env.EDGE_PROXY_HOSTS, "pixeldrain.dev,cdn.example");
   assert.equal(env.EDGE_PROXY_MODE, "cloudflare");
+  assert.equal(env.PROVIDER_HEALTH, store);
   assert.equal(env.FAILOVER_TOKEN_TTL_SECONDS, "3600");
   assert.equal(env.ENABLE_MIRROR_FAILOVER, "true");
   assert.equal(env.DIAG_TRACE, "1");
   assert.equal(getEdgeProxyConfig(env).enabled, true);
   assert.equal(getFailoverTokenTtlSeconds(env), 3600);
+});
+
+test("multi-chunk probe measures true first byte and sustained throughput while cancelling at 256 KiB", async () => {
+  const originalFetch = globalThis.fetch;
+  let delivered = 0;
+  let cancelled = false;
+  globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (delivered >= 512 * 1024) { controller.close(); return; }
+      const chunk = new Uint8Array(64 * 1024);
+      if (delivered === 0) chunk.set([0x1a, 0x45, 0xdf, 0xa3]);
+      delivered += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel() { cancelled = true; }
+  }, { highWaterMark: 0 }), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/262144" } });
+  try {
+    const result = await probeStreams([item("https://chunks.example/video.mkv", { probePolicy: "probe" })], {}, new AbortController().signal);
+    const probe = result.get(0)!;
+    assert.equal(probe.outcome, "PASS");
+    assert.ok((probe.headerMs ?? 0) >= 0);
+    assert.ok((probe.firstByteMs ?? 0) >= (probe.headerMs ?? 0));
+    assert.ok((probe.sustainedSpeedMbps ?? 0) > 0);
+    assert.equal(probe.supportsRanges, true);
+    assert.equal(delivered, 262144);
+    assert.equal(cancelled, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("HTTP 200 to a Range request is marked range-degraded and never reads a full file", async () => {
+  const originalFetch = globalThis.fetch;
+  let delivered = 0;
+  let cancelled = false;
+  globalThis.fetch = async () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      const chunk = new Uint8Array(64 * 1024);
+      if (delivered === 0) chunk.set([0x1a, 0x45, 0xdf, 0xa3]);
+      delivered += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    cancel() { cancelled = true; }
+  }, { highWaterMark: 0 }), { status: 200, headers: { "content-type": "video/mp4" } });
+  try {
+    const result = await probeStreams([item("https://no-range.example/movie.mkv", { probePolicy: "probe" })], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.outcome, "PASS");
+    assert.equal(result.get(0)?.supportsRanges, false);
+    assert.equal(result.get(0)?.rangeDegraded, true);
+    assert.equal(delivered, 262144);
+    assert.equal(cancelled, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("secondary range follows only safe redirects and rejects private redirect targets", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = String(input); calls.push(url);
+    const range = new Headers(init?.headers).get("Range");
+    if (range === "bytes=0-262143") return new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
+    return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/private" } });
+  };
+  try {
+    const result = await probeStreams([item("https://safe.example/video.mp4", { probePolicy: "probe" })], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.outcome, "FAIL");
+    assert.match(result.get(0)?.reason ?? "", /secondary redirect rejected by SSRF policy/i);
+    assert.equal(calls.some(url => url.includes("127.0.0.1")), false);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("redirect flattening accepts stable HTTPS media URLs but never signed or expiring targets", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async input => String(input).includes("origin.example")
+      ? new Response(null, { status: 302, headers: { location: "https://cdn.example/video.mp4" } })
+      : new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/262144" } });
+    let result = await probeStreams([item("https://origin.example/start", { probePolicy: "probe" })], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.finalUrl, "https://cdn.example/video.mp4");
+    globalThis.fetch = async input => String(input).includes("origin.example")
+      ? new Response(null, { status: 302, headers: { location: "https://cdn.example/video.mp4?X-Amz-Expires=300&X-Amz-Signature=temporary" } })
+      : new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/262144" } });
+    result = await probeStreams([item("https://origin.example/expiring", { probePolicy: "probe" })], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.finalUrl, undefined);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("provider circuit opens after three failures, persists across restart, half-opens once and recovers", async () => {
+  clearProviderHealthForTests();
+  const directory = await mkdtemp(join(tmpdir(), "stream-optimizer-provider-breaker-"));
+  const now = 1_800_000_000_000;
+  try {
+    const file = join(directory, "cache.json");
+    const storeA = new JsonTtlStore(file);
+    const envA: Env = { PROVIDER_HEALTH: storeA };
+    for (let index = 0; index < 3; index += 1) await recordProviderResult(envA, "provider-a", false, 2200, undefined, now + index);
+    const open = await acquireProviderPermit(envA, "provider-a", now + 10);
+    assert.equal(open.allowed, false);
+    assert.equal(open.reason, "Provider circuit is open");
+    await storeA.flush();
+    clearProviderHealthForTests();
+    const storeB = new JsonTtlStore(file);
+    const envB: Env = { PROVIDER_HEALTH: storeB };
+    const restored = await getProviderHealth(envB, "provider-a");
+    assert.equal(restored.failCount, 3);
+    assert.equal(restored.consecutiveFails, 3);
+    assert.equal(restored.cooldownUntil, now + 2 + PROVIDER_COOLDOWN_MS);
+    const attempts = await Promise.all([
+      acquireProviderPermit(envB, "provider-a", now + PROVIDER_COOLDOWN_MS + 10),
+      acquireProviderPermit(envB, "provider-a", now + PROVIDER_COOLDOWN_MS + 11)
+    ]);
+    assert.equal(attempts.filter(attempt => attempt.allowed).length, 1);
+    const recovering = attempts.find(attempt => attempt.allowed)!;
+    assert.deepEqual(recovering, { allowed: true, halfOpen: true });
+    await recordProviderResult(envB, "provider-a", true, 120, 45, now + PROVIDER_COOLDOWN_MS + 12);
+    const closed = await getProviderHealth(envB, "provider-a");
+    assert.equal(closed.consecutiveFails, 0);
+    assert.equal(closed.cooldownUntil, 0);
+    assert.equal(closed.okCount, 1);
+    await recordProviderPerformance(envB, "provider-a", 90, 40, now + PROVIDER_COOLDOWN_MS + 13);
+    const measured = await getProviderHealth(envB, "provider-a");
+    assert.equal(measured.emaLatencyMs, 1445.2);
+    assert.equal(measured.emaDeliveredMbps, 44);
+    await storeB.flush();
+  } finally { clearProviderHealthForTests(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("provider health summary reports circuit states without exposing URLs or secrets", async () => {
+  clearProviderHealthForTests();
+  const store = kvMock();
+  const env: Env = { PROVIDER_HEALTH: store.kv };
+  const now = Date.now();
+  await recordProviderResult(env, "provider-safe-id", true, 85, 32, now);
+  const response = await app.fetch(new Request("https://addon.example/health"), { ...env, UPSTREAMS_JSON: JSON.stringify([source({ id: "provider-safe-id" })]) });
+  const body = await response.json() as any;
+  assert.equal(body.providers[0].providerId, "provider-safe-id");
+  assert.equal(body.providers[0].state, "closed");
+  assert.equal(body.providers[0].emaLatencyMs, 85);
+  assert.equal(JSON.stringify(body).includes("https://"), false);
+  clearProviderHealthForTests();
+});
+
+test("adaptive request budget fans out concurrently, caps a hanging provider and hands remaining time to probing", async () => {
+  const originalFetch = globalThis.fetch;
+  const started = Date.now();
+  let probeStartedAt = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("fast-adapter.example")) {
+      await new Promise(resolve => setTimeout(resolve, 40));
+      return Response.json({ streams: [{ url: "https://media.example/adaptive.mp4", name: "Hindi 1080p WEB-DL", sizeBytes: 1024 ** 3 }] });
+    }
+    if (url.includes("slow-adapter.example")) return await new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal as AbortSignal;
+      if (signal.aborted) reject(new Error("aborted"));
+      else signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+    probeStartedAt = Date.now();
+    return new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
+  };
+  try {
+    const env: Env = { LANGUAGE_FILTER: "off", UPSTREAMS_JSON: JSON.stringify([
+      source({ id: "fast", baseUrl: "https://fast-adapter.example/manifest.json", probePolicy: "probe" }),
+      source({ id: "slow", baseUrl: "https://slow-adapter.example/manifest.json", probePolicy: "probe" })
+    ]) };
+    const response = await app.fetch(new Request("https://addon.example/stream/movie/ttbudget.json"), env);
+    assert.equal(response.status, 200);
+    assert.ok(probeStartedAt - started >= 1_800, "probe should begin after the slow upstream reaches its soft cap");
+    assert.ok(probeStartedAt - started <= 2_500, "upstream cap must preserve probe time inside the global deadline");
+    assert.ok(Date.now() - started < 4_500);
+  } finally { globalThis.fetch = originalFetch; clearProviderHealthForTests(); }
 });
 
 test("signed ephemeral /play redirects fail over after 403 and never embed mirror URLs or tokens", async () => {
@@ -1245,6 +1453,7 @@ test("mirror failover endpoint is gated and health summary redacts hostnames", a
 
 test("PixelDrain canonical URL is probed and cached before signed edge-proxy playback wrapping", async () => {
   const originalFetch = globalThis.fetch;
+  clearProviderHealthForTests();
   const cache = kvMock();
   const rawUrl = "https://PIXELDRAIN.dev:443/api/file/cache-key-test?z=2&a=1#fragment";
   const canonical = canonicalizeMediaUrl(rawUrl)!;
@@ -1257,10 +1466,10 @@ test("PixelDrain canonical URL is probed and cached before signed edge-proxy pla
     }
     mediaHits += 1;
     const range = new Headers(init?.headers).get("Range") ?? "";
-    if (range === "bytes=0-131071") {
-      const bytes = new Uint8Array(131072);
+    if (range === "bytes=0-262143") {
+      const bytes = new Uint8Array(262144);
       bytes.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
-      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/1000000" } });
     }
     return new Response(new Uint8Array(65536), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 400000-465535/1000000" } });
   };
@@ -1290,10 +1499,37 @@ test("PixelDrain canonical URL is probed and cached before signed edge-proxy pla
     const secondBody = await second.json() as { streams: Array<{ url: string }> };
     assert.equal(new URL(secondBody.streams[0]!.url).searchParams.get("url"), canonical);
     assert.equal(mediaHits, firstMediaHits, "second request should reuse the raw canonical probe cache entry");
-    const cacheReads = cache.reads.filter(key => key.startsWith("probe:v3:"));
+    const cacheReads = cache.reads.filter(key => key.startsWith("probe:v4:"));
     assert.equal(cacheReads.length, 2);
     assert.deepEqual(new Set(cacheReads), new Set([cacheKey]));
-  } finally { globalThis.fetch = originalFetch; }
+  } finally { globalThis.fetch = originalFetch; clearProviderHealthForTests(); }
+});
+
+test("stable redirect flattening emits final PixelDrain URL through the edge proxy after probing origin", async () => {
+  const originalFetch = globalThis.fetch;
+  const cache = kvMock();
+  const rawOrigin = "https://origin.example/redirect-me";
+  const finalMedia = "https://pixeldrain.dev/api/file/final-target";
+  let originProbeCount = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/stream/movie/")) return Response.json({ streams: [{ url: rawOrigin, name: "Hindi 1080p WEB-DL", behaviorHints: { filename: "Flattened.Movie.2026.1080p.WEB-DL.Hindi.mkv" } }] });
+    if (url === rawOrigin) { originProbeCount += 1; return new Response(null, { status: 302, headers: { location: finalMedia } }); }
+    return new Response(new Uint8Array(262144), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-262143/262144" } });
+  };
+  try {
+    const response = await app.fetch(new Request("https://addon.example/stream/movie/ttflatten.json"), {
+      UPSTREAMS_JSON: JSON.stringify([source({ id: "flatten-provider", probePolicy: "probe" })]),
+      LANGUAGE_FILTER: "off", RESOLVE_CACHE: cache.kv as any, HOST_HEALTH: cache.kv as any,
+      EDGE_PROXY_MODE: "cloudflare", EDGE_PROXY_URL: "https://stream-edge-proxy.example.workers.dev",
+      EDGE_PROXY_SECRET: "edge-proxy-flatten-test-secret", EDGE_PROXY_HOSTS: "pixeldrain.dev"
+    });
+    const body = await response.json() as { streams: Array<{ url: string }> };
+    const playback = new URL(body.streams[0]!.url);
+    assert.equal(originProbeCount, 1);
+    assert.equal(playback.origin, "https://stream-edge-proxy.example.workers.dev");
+    assert.equal(playback.searchParams.get("url"), finalMedia);
+  } finally { globalThis.fetch = originalFetch; clearProviderHealthForTests(); }
 });
 
 test("/play redirect applies the signed edge proxy only after selecting a raw PixelDrain mirror", async () => {

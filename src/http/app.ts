@@ -12,9 +12,11 @@ import { applyEdgeProxy } from "../services/edgeProxy.ts";
 import { getFailoverTokenTtlSeconds } from "../config/env.ts";
 import { isHubCloudLanding, resolveHubCloudDirect } from "../services/hubcloudResolver.ts";
 import { extractStreams, getUpstreams, normalizeUpstreamResults } from "../domain/normalization.ts";
-import { GLOBAL_DEADLINE_MS, INITIAL_PROBE_RANGE_BYTES, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
+import { GLOBAL_DEADLINE_MS, INITIAL_PROBE_RANGE_BYTES, INITIAL_SAMPLE_TIME_CAP_MS, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, MINIMUM_PROBE_BUDGET_MS, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
 import type { Env } from "../config/env.ts";
 import type { AddonManifest, UpstreamConfig, UpstreamFetchResult } from "../domain/types.ts";
+import { acquireProviderPermit, getProviderHealthSummary, recordProviderPerformance, recordProviderResult, releaseProviderPermit } from "../services/providerHealth.ts";
+import { AdaptiveRequestBudget } from "../infra/requestBudget.ts";
 
 const app = new Hono<{ Bindings: Env }>();
 app.use("*", cors({ origin: "*", allowMethods: ["GET", "OPTIONS"] }));
@@ -56,19 +58,28 @@ async function fetchUpstream(
   sourceOrder: number,
   type: string,
   id: string,
-  globalSignal: AbortSignal
+  globalSignal: AbortSignal,
+  env: Env,
+  budget: AdaptiveRequestBudget
 ): Promise<UpstreamFetchResult> {
+  const permit = await acquireProviderPermit(env, source.id);
+  if (!permit.allowed) return { source, streams: [], sourceOrder, error: permit.reason ?? "Provider circuit open" };
   if (globalSignal.aborted) {
+    await releaseProviderPermit(env, source.id);
     return { source, streams: [], sourceOrder, error: "Global deadline reached" };
+  }
+  const timeoutMs = budget.upstreamTimeoutMs();
+  if (timeoutMs <= 0) {
+    await releaseProviderPermit(env, source.id);
+    return { source, streams: [], sourceOrder, error: "No upstream budget remains" };
   }
 
   const controller = new AbortController();
   const abortGlobal = () => controller.abort("Global request aborted");
   globalSignal.addEventListener("abort", abortGlobal, { once: true });
-  const timeout = setTimeout(
-    () => controller.abort("Upstream timeout"),
-    UPSTREAM_TIMEOUT_MS
-  );
+  const timeout = setTimeout(() => controller.abort("Upstream soft timeout"), timeoutMs);
+  const started = Date.now();
+  let recorded = false;
 
   try {
     const requestUrl = upstreamUrl(source, type, id);
@@ -82,12 +93,10 @@ async function fetchUpstream(
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
-      return {
-        source,
-        streams: [],
-        sourceOrder,
-        error: `Upstream returned HTTP ${response.status}`
-      };
+      const error = `Upstream returned HTTP ${response.status}`;
+      await recordProviderResult(env, source.id, false, Date.now() - started);
+      recorded = true;
+      return { source, streams: [], sourceOrder, error };
     }
 
     let payload: unknown;
@@ -95,11 +104,19 @@ async function fetchUpstream(
       payload = await response.json();
     } catch {
       // response.json() locks the body; do not cancel it again.
+      await recordProviderResult(env, source.id, false, Date.now() - started);
+      recorded = true;
       return { source, streams: [], sourceOrder, error: "Invalid upstream JSON" };
     }
 
-    return { source, streams: extractStreams(payload), sourceOrder };
+    const streams = extractStreams(payload);
+    await recordProviderResult(env, source.id, true, Date.now() - started);
+    recorded = true;
+    return { source, streams, sourceOrder };
   } catch (error) {
+    if (!globalSignal.aborted) await recordProviderResult(env, source.id, false, Date.now() - started);
+    else await releaseProviderPermit(env, source.id);
+    recorded = true;
     return {
       source,
       streams: [],
@@ -107,21 +124,26 @@ async function fetchUpstream(
       error: error instanceof Error ? error.message : "Unknown upstream error"
     };
   } finally {
+    if (!recorded && controller.signal.aborted) {
+      if (globalSignal.aborted) await releaseProviderPermit(env, source.id);
+      else await recordProviderResult(env, source.id, false, Date.now() - started);
+    }
     clearTimeout(timeout);
     globalSignal.removeEventListener("abort", abortGlobal);
   }
 }
 
-app.get("/health", c => c.json({
+app.get("/health", async c => c.json({
   status: "ok", service: "stream-optimizer", version: addonVersion(c.env),
-  hosts: getHostHealthSummary()
+  hosts: getHostHealthSummary(),
+  providers: await getProviderHealthSummary(c.env, getUpstreams(c.env).map(source => source.id))
 }, 200, { "Cache-Control": "no-store" }));
 
-app.get("/", c => c.json({
+app.get("/", async c => c.json({
   name: addonName(c.env),
   version: addonVersion(c.env),
   status: "ok",
-  phase: 1,
+  phase: 2,
   adapters: getUpstreams(c.env).map(source => ({
     id: source.id,
     name: source.name,
@@ -135,19 +157,24 @@ app.get("/", c => c.json({
     concurrency: MAX_CONCURRENT_PROBES,
     timeoutMs: PROBE_TIMEOUT_MS,
     rangeBytes: INITIAL_PROBE_RANGE_BYTES,
+    sampleTimeCapMs: INITIAL_SAMPLE_TIME_CAP_MS,
+    upstreamSoftTimeoutMs: UPSTREAM_TIMEOUT_MS,
+    minimumProbeBudgetMs: MINIMUM_PROBE_BUDGET_MS,
     secondaryRangeBytes: SECONDARY_PROBE_RANGE_BYTES,
     secondaryOffset: SECONDARY_PROBE_OFFSET,
     secondaryTimeoutMs: SECONDARY_PROBE_TIMEOUT_MS,
     cacheTtlSeconds: Number(c.env.PROBE_CACHE_TTL_SECONDS ?? "900"),
     globalDeadlineMs: GLOBAL_DEADLINE_MS,
-    minimumRemainingBeforeProbeMs: 900
+    minimumRemainingBeforeProbeMs: 900,
+    upstreamConcurrency: MAX_CONCURRENT_FETCHES
   },
-  storage: { HOST_HEALTH: { bound: Boolean(c.env.HOST_HEALTH), driver: "local-json-ttl" }, RESOLVE_CACHE: { bound: Boolean(c.env.RESOLVE_CACHE) } },
+  storage: { HOST_HEALTH: { bound: Boolean(c.env.HOST_HEALTH), driver: "local-json-ttl" }, PROVIDER_HEALTH: { bound: Boolean(c.env.PROVIDER_HEALTH || c.env.HOST_HEALTH), driver: "local-json-ttl" }, RESOLVE_CACHE: { bound: Boolean(c.env.RESOLVE_CACHE) } },
   excludeKeywords: (c.env.EXCLUDE_KEYWORDS ?? "")
     .split(",").map(value => value.trim()).filter(Boolean),
   filters: { language: c.env.LANGUAGE_FILTER ?? "hindi", languageFallback: "Other languages fill a tier only when no preferred-language candidate exists", minSeeders: Number(c.env.MIN_SEEDERS ?? "5"), maxPerProviderQuality: Math.max(1, Math.min(6, Math.floor(Number(c.env.MAX_PER_PROVIDER_QUALITY ?? "1") || 1))), maxStreams: Number(c.env.MAX_STREAMS ?? "6"), allowedResolutions: ["2160p", "1080p", "720p"], max4kGb: Number(c.env.MAX_4K_GB ?? "28"), max1080pGb: Number(c.env.MAX_1080P_GB ?? "18"), max720pGb: Number(c.env.MAX_720P_GB ?? "8"), maxBitrateMbps: { "2160p": Number(c.env.MAX_4K_BITRATE_MBPS ?? "65"), "1080p": Number(c.env.MAX_1080P_BITRATE_MBPS ?? "24"), "720p": Number(c.env.MAX_720P_BITRATE_MBPS ?? "12") }, globalBestOnly: (c.env.GLOBAL_BEST_ONLY ?? "false").toLowerCase() === "true" },
   resolver: { enabled: true, type: "signed-redirect", endpoint: "/resolve", providers: ["HubCloud", "R2"] },
   mirrorFailover: { enabled: c.env.ENABLE_MIRROR_FAILOVER === "true", endpoint: "/play/:id", ttlSeconds: getFailoverTokenTtlSeconds(c.env) },
+  providerCircuits: await getProviderHealthSummary(c.env, getUpstreams(c.env).map(source => source.id)),
   edgeProxy: { configured: Boolean(c.env.EDGE_PROXY_URL && c.env.EDGE_PROXY_SECRET), mode: c.env.EDGE_PROXY_MODE ?? "cloudflare" },
   endpoints: { manifest: "/manifest.json", stream: "/stream/:type/:id", resolve: "/resolve", play: "/play/:id" }
 }));
@@ -257,17 +284,13 @@ app.get("/stream/:type/:id", async c => {
 
   const requestStartedAt = Date.now();
   try {
-    const upstreamResults: UpstreamFetchResult[] = [];
-    for (let offset = 0; offset < upstreams.length; offset += MAX_CONCURRENT_FETCHES) {
-      const batch = upstreams.slice(offset, offset + MAX_CONCURRENT_FETCHES);
-      const settled = await Promise.allSettled(batch.map((source, batchIndex) =>
-        fetchUpstream(source, offset + batchIndex, type, id, controller.signal)
-      ));
-      settled.forEach((result, index) => {
-        if (result.status === "fulfilled") upstreamResults.push(result.value);
-        else upstreamResults.push({ source: batch[index]!, streams: [], sourceOrder: offset + index, error: result.reason instanceof Error ? result.reason.message : "Upstream rejected" });
-      });
-    }
+    const budget = new AdaptiveRequestBudget(requestStartedAt, GLOBAL_DEADLINE_MS, UPSTREAM_TIMEOUT_MS, MINIMUM_PROBE_BUDGET_MS);
+    const settled = await Promise.allSettled(upstreams.slice(0, MAX_CONCURRENT_FETCHES).map((source, index) =>
+      fetchUpstream(source, index, type, id, controller.signal, c.env, budget)
+    ));
+    const upstreamResults: UpstreamFetchResult[] = settled.map((result, index) => result.status === "fulfilled"
+      ? result.value
+      : { source: upstreams[index]!, streams: [], sourceOrder: index, error: result.reason instanceof Error ? result.reason.message : "Upstream rejected" });
     const normalizedRaw = normalizeUpstreamResults(upstreamResults).map(item => ({
       ...item,
       mediaType: type as "movie" | "series",
@@ -294,12 +317,34 @@ app.get("/stream/:type/:id", async c => {
       };
     }));
     const unique = deduplicateStreams(normalized);
-    const elapsed = Date.now() - requestStartedAt;
-    const remaining = GLOBAL_DEADLINE_MS - elapsed;
-    const probes = remaining >= 900
+    const remaining = budget.remainingMs();
+    const probes = budget.canProbe(900)
       ? await probeStreams(unique, c.env, controller.signal)
       : new Map();
-    const rankedBeforeReleaseDedupe = await scoreStreams(unique, probes, c.env);
+    const providerProbeResults = new Map<string, { failures: number; bestSpeed?: number; bestLatency?: number }>();
+    for (let index = 0; index < unique.length; index += 1) {
+      const probe = probes.get(index);
+      if (!probe || unique[index]!.sourceKind === "p2p") continue;
+      const providerId = unique[index]!.sourceId;
+      const aggregate = providerProbeResults.get(providerId) ?? { failures: 0 };
+      if (probe.outcome === "FAIL") aggregate.failures += 1;
+      if (probe.outcome === "PASS") {
+        const speed = probe.effectiveMbps ?? probe.sustainedSpeedMbps ?? probe.speedMbps;
+        if (typeof speed === "number" && (aggregate.bestSpeed === undefined || speed > aggregate.bestSpeed)) aggregate.bestSpeed = speed;
+        const latency = probe.firstByteMs ?? probe.ttfbMs;
+        if (typeof latency === "number" && (aggregate.bestLatency === undefined || latency < aggregate.bestLatency)) aggregate.bestLatency = latency;
+      }
+      providerProbeResults.set(providerId, aggregate);
+    }
+    await Promise.all([...providerProbeResults].map(async ([providerId, metrics]) => {
+      if (metrics.bestSpeed !== undefined || metrics.bestLatency !== undefined) await recordProviderPerformance(c.env, providerId, metrics.bestLatency, metrics.bestSpeed);
+      else if (metrics.failures > 0) await recordProviderResult(c.env, providerId, false);
+    }));
+    const playbackCandidates = unique.map((item, index) => {
+      const finalUrl = probes.get(index)?.finalUrl;
+      return finalUrl ? { ...item, stream: { ...item.stream, url: finalUrl } } : item;
+    });
+    const rankedBeforeReleaseDedupe = await scoreStreams(playbackCandidates, probes, c.env);
     const ranked = deduplicateRankedStreams(rankedBeforeReleaseDedupe);
     const streams = await Promise.all(ranked.map(async entry => {
       const formatted = formatRankedStream(entry);
