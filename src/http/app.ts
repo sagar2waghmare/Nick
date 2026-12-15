@@ -248,27 +248,27 @@ app.get("/stream/:type/:id", async c => {
 
   if (!["movie", "series", "anime", "tv"].includes(type)) {
     return c.json({ streams: [], error: "Unsupported stream type" }, 400, {
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store", "X-Cache": "MISS"
     });
   }
   if (!rawId.endsWith(".json")) {
     return c.json({ streams: [], error: "Stream route must end with .json" }, 400, {
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store", "X-Cache": "MISS"
     });
   }
 
   let id: string;
   try { id = decodeURIComponent(rawId.slice(0, -5)); }
-  catch { return c.json({ streams: [], error: "Invalid encoded stream ID" }, 400, { "Cache-Control": "no-store" }); }
+  catch { return c.json({ streams: [], error: "Invalid encoded stream ID" }, 400, { "Cache-Control": "no-store", "X-Cache": "MISS" }); }
   if (!id || id.length > 512) {
     return c.json({ streams: [], error: "Invalid stream ID" }, 400, {
-      "Cache-Control": "no-store"
+      "Cache-Control": "no-store", "X-Cache": "MISS"
     });
   }
 
   const upstreams = getUpstreams(c.env);
   if (!upstreams.length) return c.json({ streams: [] }, 200, {
-    "Cache-Control": "no-store"
+    "Cache-Control": "no-store", "X-Cache": "MISS"
   });
 
   const controller = new AbortController();
@@ -321,6 +321,11 @@ app.get("/stream/:type/:id", async c => {
     const probes = budget.canProbe(900)
       ? await probeStreams(unique, c.env, controller.signal)
       : new Map();
+    // The endpoint is a HIT only when every probe result came from a fresh
+    // probe-cache entry. Stale probe entries are not served by this cache.
+    const cacheStatus = probes.size > 0 && [...probes.values()].every(probe => probe.probeState === "CACHED")
+      ? "HIT"
+      : "MISS";
     const providerProbeResults = new Map<string, { failures: number; bestSpeed?: number; bestLatency?: number }>();
     for (let index = 0; index < unique.length; index += 1) {
       const probe = probes.get(index);
@@ -391,7 +396,7 @@ app.get("/stream/:type/:id", async c => {
       console.log(JSON.stringify({ event: "stream_optimizer_diag", imdbId: id, type, durationMs: Date.now() - requestStartedAt, upstreams: upstreamResults.map(x => ({ id: x.source.id, name: x.source.name, rawCount: x.streams.length, error: diagText(x.error) })), directCandidates: direct, returned: streams.map(x => ({ quality: diagQuality({ stream: x, sourceId: "", sourceName: "", sourceKind: "direct", probePolicy: "skip", sourceOrder: 0, streamOrder: 0 }), mode: x.infoHash ? "P2P" : "Direct", provider: x.description?.match(/⚙️\s*([^\n]+)/u)?.[1] || "unknown" })) }));
     }
 
-    return c.json({ streams }, 200, { "Cache-Control": "no-store" });
+    return c.json({ streams }, 200, { "Cache-Control": "no-store", "X-Cache": cacheStatus });
   } finally {
     clearTimeout(deadline);
     requestSignal.removeEventListener("abort", abortClient);

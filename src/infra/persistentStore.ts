@@ -79,6 +79,12 @@ export class JsonTtlStore implements PersistentKvLike {
     this.timer.unref?.();
   }
 
+  private pruneExpiredEntries(now = Date.now()): void {
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(key);
+    }
+  }
+
   async flush(): Promise<void> {
     if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
     if (this.flushing) {
@@ -88,8 +94,7 @@ export class JsonTtlStore implements PersistentKvLike {
     }
     if (!this.dirty) { await this.writeChain; return; }
     this.dirty = false;
-    const now = Date.now();
-    for (const [key, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(key);
+    this.pruneExpiredEntries();
     const snapshot = JSON.stringify(Object.fromEntries(this.entries));
     const temporary = this.filePath + "." + process.pid + ".tmp";
     const operation = this.writeChain.catch(() => {}).then(async () => {

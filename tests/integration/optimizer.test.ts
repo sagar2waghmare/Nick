@@ -1,5 +1,5 @@
 import test from "node:test";
-import { access, mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
@@ -452,6 +452,71 @@ test("signed R2 object URLs are trusted direct HTTPS media", () => {
   }]);
   assert.equal(normalized[0]!.probePolicy, "trustedDirect");
   assert.equal(filterEligibleStreams(normalized, new Map(), { LANGUAGE_FILTER: "hindi" }).length, 1);
+});
+
+test("local JSON TTL store prunes expired probe and provider entries before an atomic write", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stream-optimizer-prune-"));
+  try {
+    const file = join(directory, "cache.json");
+    const now = Date.now();
+    const seed = {
+      "probe:v4:expired": { value: { outcome: "PASS" }, expiresAt: now - 1 },
+      "probe:v4:active": { value: { outcome: "PASS", checkedAt: now }, expiresAt: now + 60_000 },
+      "provider:v1:expired": { value: { providerId: "expired" }, expiresAt: now - 1 },
+      "provider:v1:active": { value: { providerId: "active" }, expiresAt: now + 60_000 }
+    };
+    await writeFile(file, JSON.stringify(seed), { mode: 0o600 });
+    const store = new JsonTtlStore(file, 60_000, 200);
+    await store.put("probe:v4:new", JSON.stringify({ outcome: "PASS" }));
+    await store.flush();
+
+    const persisted = JSON.parse(await readFile(file, "utf8")) as Record<string, { value: unknown; expiresAt: number }>;
+    assert.equal(Object.hasOwn(persisted, "probe:v4:expired"), false);
+    assert.equal(Object.hasOwn(persisted, "provider:v1:expired"), false);
+    assert.deepEqual(persisted["probe:v4:active"]?.value, { outcome: "PASS", checkedAt: now });
+    assert.deepEqual(persisted["provider:v1:active"]?.value, { providerId: "active" });
+    assert.deepEqual(persisted["probe:v4:new"]?.value, { outcome: "PASS" });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("stream endpoint reports MISS for a cold probe and HIT for a fresh cached probe", async () => {
+  clearProviderHealthForTests();
+  const mock = kvMock();
+  const env: Env = {
+    UPSTREAMS_JSON: JSON.stringify([source({ id: "x-cache-test", probePolicy: "probe" })]),
+    LANGUAGE_FILTER: "off",
+    RESOLVE_CACHE: mock.kv
+  };
+  const originalFetch = globalThis.fetch;
+  let upstreamCalls = 0;
+  let mediaProbeCalls = 0;
+  globalThis.fetch = async input => {
+    if (String(input).includes("/stream/movie/")) {
+      upstreamCalls += 1;
+      return Response.json({ streams: [{ url: "https://media.example/x-cache-test.mkv", name: "Hindi 1080p WEB-DL" }] });
+    }
+    mediaProbeCalls += 1;
+    return new Response(new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x42]), {
+      status: 206, headers: { "content-type": "video/mp4", "accept-ranges": "bytes" }
+    });
+  };
+  try {
+    const request = () => new Request("https://addon.example/stream/movie/tt9876543.json");
+    const cold = await app.fetch(request(), env);
+    assert.equal(cold.status, 200);
+    assert.equal(cold.headers.get("X-Cache"), "MISS");
+
+    const warm = await app.fetch(request(), env);
+    assert.equal(warm.status, 200);
+    assert.equal(warm.headers.get("X-Cache"), "HIT");
+    assert.equal(upstreamCalls, 2);
+    assert.equal(mediaProbeCalls, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearProviderHealthForTests();
+  }
 });
 
 test("local JSON TTL store persists entries and expires them", async () => {
