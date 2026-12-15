@@ -57,6 +57,12 @@ function hasAllowedReleaseTag(item: NormalizedStream): boolean {
   // those links when no hard-blocked source family was detected above.
   return item.sourceKind === "direct" && Boolean(item.stream.url);
 }
+export function isDeferredTrustedResolver(item: NormalizedStream): boolean {
+  if (item.probePolicy !== "trustedDirect" || !item.stream.url) return false;
+  try { return /(?:^|\/)resolve\/?$/i.test(new URL(item.stream.url).pathname); }
+  catch { return false; }
+}
+
 function validDirectUrl(item: NormalizedStream): boolean {
   if (!item.stream.url) return false;
   try { const u = new URL(item.stream.url); return (u.protocol === "http:" || u.protocol === "https:") && !u.username && !u.password; }
@@ -185,6 +191,9 @@ function p2pScore(item: NormalizedStream, env: Env): number {
 function classOf(item: NormalizedStream, probe: ProbeResult | undefined, health: HostHealthRecord,
   provider: Awaited<ReturnType<typeof getProviderHealth>>, bufferTier: string, env: Env): RankedStream["streamClass"] {
   if (!isP2P(item)) {
+    // Resolver URLs defer media validation until playback; never promote them to
+    // verified Direct even if a stale or synthetic probe result is present.
+    if (isDeferredTrustedResolver(item)) return "direct-unknown";
     if (health.cooldownUntil > Date.now() || provider.cooldownUntil > Date.now() || probe?.outcome === "FAIL" ||
       probe?.rangeDegraded || bufferTier === "risky") return "degraded";
     if (probe?.outcome === "PASS") return "direct-primary";

@@ -1,4 +1,4 @@
-# Stream Optimizer Add-on (v0.5.0)
+# Stream Optimizer Add-on (v0.5.1)
 
 A TypeScript + Hono Stremio/Nuvio stream aggregator for Cloudflare Workers and standalone Node.js. It fans out to configured add-ons, preserves original stream URLs and playback headers, deduplicates results, performs bounded direct-HTTP health probes, and ranks eligible direct and P2P results. The primary optimizer never relays video bytes; an optional separately deployed edge Worker can stream configured PixelDrain traffic without buffering.
 
@@ -52,7 +52,7 @@ Optional `EXCLUDE_KEYWORDS` is a comma-separated list of terms to exclude from s
 
 Release eligibility hard-blocks CAM/HDCAM, TS/HDTS/TELESYNC, TC, SCR/DVDSCR, PreDVD, R5, HDRip (including punctuation variants), and unsupported rip/TV-source families. Direct streams may be accepted when the provider omits a release-source tag, provided no blocked source label is present; OTT labels such as WEB, AMZN, NF, DSNP, and similar are accepted. Untagged P2P releases remain provenance-gated.
 
-## Ranking (v0.5.0 Phase 3)
+## Ranking (v0.5.1 Phase 3)
 
 The eligibility stage rejects malformed stream locators, confirmed failed probes, and configured excluded keywords. Unknown probe outcomes and streams without optional size, bitrate, or seeder metadata remain eligible.
 
@@ -95,7 +95,7 @@ The Worker compatibility entry remains src/index.ts in Wrangler; it re-exports t
 
 ## Standalone Node.js (Alwaysdata)
 
-Version 0.5.0 keeps mirror failover sets in the persistent JSON TTL store so signed `/play/:id` links survive process restarts. JSON cache writes are coalesced with a 200 ms flush window and flushed during graceful shutdown. Provider requests fan out concurrently under a 4.5-second global deadline with a 2.2-second soft upstream cap and persisted provider circuit breakers (three consecutive failures open a four-minute cooldown; one half-open recovery probe is allowed). Direct media probes request 256 KiB, measure response-header and first-body-byte latency, sample multiple chunks for up to 900 ms, cancel immediately at the sample cap, and use a strict 64 KiB secondary range at 40% when valid range metadata is available. HubCloud resolution is capped at 5 seconds, four pages, depth two, and three parallel media checks. Bitrate-versus-probe-speed buffer scoring (120-minute movie / 45-minute episode defaults when runtime metadata is absent), a secondary 64 KiB Range probe near 40% of known file size, and a shared Node 24 `undici` keep-alive Agent. The probe uses the slower sample for scoring; unknown file sizes skip the second probe and buffer adjustment.
+Version 0.5.1 keeps mirror failover sets in the persistent JSON TTL store so signed `/play/:id` links survive process restarts. JSON cache writes are coalesced with a 200 ms flush window and flushed during graceful shutdown. Provider requests fan out concurrently under a 4.5-second global deadline with a 2.2-second soft upstream cap and persisted provider circuit breakers (three consecutive failures open a four-minute cooldown; one half-open recovery probe is allowed). Direct media probes request 256 KiB, measure response-header and first-body-byte latency, sample multiple chunks for up to 900 ms, cancel immediately at the sample cap, and use a strict 64 KiB secondary range at 40% when valid range metadata is available. HubCloud resolution is capped at 5 seconds, four pages, depth two, and three parallel media checks. Bitrate-versus-probe-speed buffer scoring (120-minute movie / 45-minute episode defaults when runtime metadata is absent), a secondary 64 KiB Range probe near 40% of known file size, and a shared Node 24 `undici` keep-alive Agent. The probe uses the slower sample for scoring; unknown file sizes skip the second probe and buffer adjustment.
 
 When `ENABLE_MIRROR_FAILOVER=true`, same-release Direct mirrors are kept as ordered backups behind short-lived signed `/play/:id` URLs. The redirector tests each mirror with a bounded Range request and issues a 302 to the first usable target. Mirror targets, expiry, last-use time and per-mirror failure timestamps are persisted under a short-lived namespaced cache key; signed URLs contain only the opaque set ID, expiry and HMAC. These values are never written to logs.
 
@@ -122,7 +122,7 @@ The signed resolver follows HubCloud's landing page to its first-party link-gene
 
 UPSTREAMS_JSON remains the source registry. The included production configuration uses the HdHub Stremio source (which currently returns direct PixelDrain/R2 links for HDHub4u/4KHDHub releases) and Torrentio. Additional Stremio stream providers can be added as HTTPS manifest sources without changing the shared ranker. A dedicated UHDMovies scraper is not included in this first port; Sootio's HTTP-provider modules were reviewed but not embedded because they are coupled to the wider Sootio runtime and its dependencies.
 
-## Stream selection and playback health (v0.5.0)
+## Stream selection and playback health (v0.5.1)
 
 The optimizer accepts only 2160p/4K, 1080p and 720p. It rejects CAM/HDCAM, TS/HDTS, TC, SCR/DVDSCR, PreDVD, R5, HDRip (including punctuation variants), DVDRip, BRRip and other explicit low-grade labels. Release provenance must identify WEB-DL, WEBRip, BluRay, BDRip or Remux; unknown provenance is rejected rather than assumed clean.
 
@@ -134,7 +134,7 @@ Direct media URLs (including allowlisted PixelDrain/CDN links) receive an initia
 
 The addon redirects clients to direct media/CDN URLs and never proxies video bytes. The HubCloud resolver validates signed CDN targets with a byte-range request and revalidates cached signed URLs before reuse. A third-party CDN can still fail or throttle after the check; no preflight can guarantee zero future playback errors or sustained 4K throughput. Resolver-side upstream failures remain reported as gateway errors rather than being hidden as successful streams.
 
-### v0.5.0 verification
+### v0.5.1 verification
 
 ```bash
 npm run typecheck
@@ -147,7 +147,7 @@ curl -i https://YOUR_HOST/optimizer/stream/movie/tt5074352.json
 
 Check that each response contains at most one Direct and one P2P option for each of 4K/1080p/720p, that no low-grade rip labels appear, and that direct cards with probe metadata show HTTP status/TTFB. For playback validation, open a returned Direct URL and test a small byte range; then measure sustained throughput in the actual player. Do not treat bounded preflight ranges as a sustained-speed guarantee.
 
-The bundled HdHub manifest configuration requests all three quality tiers (`2160p,1080p,720p`). If a particular title still has only one Direct tier after v0.5.0, compare the raw HdHub `/stream/movie/<imdb-id>.json` payload with the optimizer's response: if HdHub itself returns only 4K, the missing 1080p/720p links are upstream availability/configuration, not something the aggregator can synthesize. If the raw payload contains the lower tiers, the ranker now retains them independently of the P2P tier cap.
+The bundled HdHub manifest configuration requests all three quality tiers (`2160p,1080p,720p`). If a particular title still has only one Direct tier after v0.5.1, compare the raw HdHub `/stream/movie/<imdb-id>.json` payload with the optimizer's response: if HdHub itself returns only 4K, the missing 1080p/720p links are upstream availability/configuration, not something the aggregator can synthesize. If the raw payload contains the lower tiers, the ranker now retains them independently of the P2P tier cap.
 
 
 ## v0.3.1 resolver and probe fixes

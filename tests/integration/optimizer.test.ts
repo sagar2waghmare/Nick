@@ -88,7 +88,7 @@ test("health endpoint responds with no-store and CORS headers", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.0", hosts: [], providers: [] });
+  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.1", hosts: [], providers: [] });
 });
 
 test("encoded episode ID routes and unsupported types reject", async () => {
@@ -1716,6 +1716,33 @@ test("unprobed Direct candidates rank by persisted host and provider EWMA speed,
   const ranked = await scoreStreams([slow, fast], new Map(), { LANGUAGE_FILTER: "hindi", HOST_HEALTH: store.kv, PROVIDER_HEALTH: store.kv });
   assert.equal(ranked[0]?.item.sourceId, "phase3-fast-provider");
   assert.equal(ranked[0]?.streamClass, "direct-unknown");
+});
+
+test("trusted /resolve Direct cards get neutral three stars and stay below verified smooth Direct", async () => {
+  const resolver = item("https://addon.example/optimizer/resolve?u=https%3A%2F%2Fhubcloud.example%2Fdrive%2Ffile&sig=test-only", {
+    sourceId: "hdhub-resolver", sourceName: "HdHub", probePolicy: "trustedDirect",
+    stream: { url: "https://addon.example/optimizer/resolve?u=https%3A%2F%2Fhubcloud.example%2Fdrive%2Ffile&sig=test-only", name: "Hindi 1080p WEB-DL HEVC", sizeBytes: 3.2 * 1024 ** 3 }
+  });
+  const verified = item("https://verified.example/movie.mkv", {
+    sourceId: "verified-direct", sourceName: "Verified CDN", probePolicy: "probe",
+    stream: { url: "https://verified.example/movie.mkv", name: "Hindi 1080p WEB-DL HEVC", sizeBytes: 3.2 * 1024 ** 3 }
+  });
+  const probes = new Map([[1, {
+    outcome: "PASS", host: "verified.example", status: 206, firstByteMs: 110,
+    effectiveMbps: 42, supportsRanges: true, rangeDegraded: false,
+    confidence: "high", headroom: "smooth", checkedAt: Date.now()
+  } as const]]);
+  const ranked = await scoreStreams([resolver, verified], probes, { LANGUAGE_FILTER: "hindi" });
+  const resolverRank = ranked.find(x => x.item === resolver)!;
+  const verifiedRank = ranked.find(x => x.item === verified)!;
+  assert.equal(resolverRank.streamClass, "direct-unknown");
+  assert.equal(starRating(resolverRank), 3);
+  const card = formatRankedStream(resolverRank);
+  assert.equal(card.name, "1080p • ★★★☆☆");
+  assert.equal(card.description, "Direct Resolver · Verified on play\n🎬 HdHub · addon Direct\n🎞️ HEVC · Hindi · 3.2 GB");
+  assert.equal(verifiedRank.streamClass, "direct-primary");
+  assert.ok(starRating(verifiedRank) >= 4);
+  assert.ok(ranked.indexOf(verifiedRank) < ranked.indexOf(resolverRank));
 });
 
 test("risky and HTTP 200 range-degraded Directs fall below healthy Direct and strong P2P with star caps", async () => {

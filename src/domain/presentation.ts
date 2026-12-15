@@ -1,4 +1,5 @@
 import type { RankedStream, StreamObject } from "./types.ts";
+import { isDeferredTrustedResolver } from "./ranking.ts";
 
 function sourceText(stream: StreamObject): string {
   return [stream.title, stream.description, stream.behaviorHints?.filename,
@@ -79,6 +80,7 @@ export function starRating(entry: RankedStream): number {
   const direct = !p2p;
   const rangeDegraded = entry.probe?.rangeDegraded === true || entry.probe?.status === 200 && entry.probe?.supportsRanges !== true;
   const headroom = entry.probe?.headroom ?? (entry.badge === "⚡ Smooth" ? "smooth" : entry.badge === "✓ Playable" ? "playable" : entry.badge === "⚠️ Risky" ? "risky" : "unknown");
+  if (isDeferredTrustedResolver(entry.item)) return 3;
   if (direct && (entry.streamClass === "degraded" || headroom === "risky")) return 1;
   let rating = entry.score >= 85 ? 5 : entry.score >= 70 ? 4 : entry.score >= 55 ? 3 : entry.score >= 35 ? 2 : 1;
   if (p2p) return Math.min(3, Math.max(1, rating));
@@ -114,6 +116,8 @@ function formatDescription(entry: RankedStream, direct: boolean): string {
     const status = entry.probe.rangeDegraded || entry.probe.status === 200 && !entry.probe.supportsRanges ? "No Seek" :
       headroom === "smooth" ? "Smooth" : headroom === "playable" ? "Playable" : headroom === "risky" ? "Buffer Risk" : "Unrated";
     lines.push(`${headroom === "risky" || status === "No Seek" ? "⚠️" : "⚡"} ${speed && speed > 0 ? `${speed.toFixed(1)} Mbps` : "Speed unmeasured"} · ${firstByte !== undefined ? `${Math.round(firstByte)}ms` : "TTFB n/a"} · ${status}`);
+  } else if (isDeferredTrustedResolver(entry.item)) {
+    lines.push("Direct Resolver · Verified on play");
   } else {
     lines.push("Unprobed · Speed/TTFB unavailable");
   }

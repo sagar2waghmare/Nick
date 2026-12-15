@@ -26,7 +26,7 @@ function addonName(env: Env): string {
 }
 
 function addonVersion(env: Env): string {
-  return env.ADDON_VERSION?.trim() || "0.5.0";
+  return env.ADDON_VERSION?.trim() || "0.5.1";
 }
 
 function manifest(env: Env): AddonManifest {
