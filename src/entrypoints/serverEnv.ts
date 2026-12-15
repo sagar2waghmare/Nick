@@ -4,7 +4,7 @@ import type { Env, PersistentKvLike } from "../config/env.ts";
 export function createServerEnv(source: NodeJS.ProcessEnv, store: PersistentKvLike): Env {
   return {
     ADDON_NAME: source.ADDON_NAME || "Stream Optimizer",
-    ADDON_VERSION: source.ADDON_VERSION || "0.4.0",
+    ADDON_VERSION: source.ADDON_VERSION || "0.5.0",
     UPSTREAMS_JSON: source.UPSTREAMS_JSON,
     EXCLUDE_KEYWORDS: source.EXCLUDE_KEYWORDS || "cam,hdcam,ts,telesync,hdts,tc,scr,dvdscr,predvd,r5,hdrip",
     LANGUAGE_FILTER: source.LANGUAGE_FILTER || "hindi",

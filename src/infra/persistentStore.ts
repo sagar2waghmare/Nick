@@ -3,13 +3,21 @@ import { dirname } from "node:path";
 import type { PersistentKvLike } from "../config/env.ts";
 
 interface Entry { value: unknown; expiresAt: number; }
+const DEFAULT_FLUSH_WINDOW_MS = 200;
 
 export class JsonTtlStore implements PersistentKvLike {
   private readonly entries = new Map<string, Entry>();
   private loaded?: Promise<void>;
-  private writes: Promise<void> = Promise.resolve();
+  private writeChain: Promise<void> = Promise.resolve();
+  private flushing?: Promise<void>;
+  private timer?: ReturnType<typeof setTimeout>;
+  private dirty = false;
 
-  constructor(private readonly filePath: string, private readonly defaultTtlMs = 30 * 24 * 60 * 60 * 1000) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly defaultTtlMs = 30 * 24 * 60 * 60 * 1000,
+    private readonly flushWindowMs = DEFAULT_FLUSH_WINDOW_MS
+  ) {}
 
   private async load(): Promise<void> {
     if (!this.loaded) this.loaded = (async () => {
@@ -40,7 +48,7 @@ export class JsonTtlStore implements PersistentKvLike {
     if (!entry) return null;
     if (entry.expiresAt <= Date.now()) {
       this.entries.delete(key);
-      await this.persist();
+      this.schedulePersist();
       return null;
     }
     if (type === "text" && typeof entry.value === "string") return entry.value;
@@ -53,20 +61,47 @@ export class JsonTtlStore implements PersistentKvLike {
     try { parsed = JSON.parse(value); } catch { parsed = value; }
     const ttl = typeof options?.expirationTtl === "number" ? Math.max(1, options.expirationTtl) * 1000 : this.defaultTtlMs;
     this.entries.set(key, { value: parsed, expiresAt: Date.now() + ttl });
-    await this.persist();
+    this.schedulePersist();
   }
 
-  private persist(): Promise<void> {
-    this.writes = this.writes.then(async () => {
+  async delete(key: string): Promise<void> {
+    await this.load();
+    if (this.entries.delete(key)) this.schedulePersist();
+  }
+
+  private schedulePersist(): void {
+    this.dirty = true;
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      void this.flush().catch(error => console.error("[store] Cache persistence failed:", error instanceof Error ? error.message : error));
+    }, Math.max(0, this.flushWindowMs));
+    this.timer.unref?.();
+  }
+
+  async flush(): Promise<void> {
+    if (this.timer) { clearTimeout(this.timer); this.timer = undefined; }
+    if (this.flushing) {
+      await this.flushing;
+      if (this.dirty) return this.flush();
+      return;
+    }
+    if (!this.dirty) { await this.writeChain; return; }
+    this.dirty = false;
+    const now = Date.now();
+    for (const [key, entry] of this.entries) if (entry.expiresAt <= now) this.entries.delete(key);
+    const snapshot = JSON.stringify(Object.fromEntries(this.entries));
+    const temporary = this.filePath + "." + process.pid + ".tmp";
+    const operation = this.writeChain.catch(() => {}).then(async () => {
       await mkdir(dirname(this.filePath), { recursive: true });
-      const now = Date.now();
-      for (const [key, value] of this.entries) if (value.expiresAt <= now) this.entries.delete(key);
-      const temporary = this.filePath + "." + process.pid + ".tmp";
-      await writeFile(temporary, JSON.stringify(Object.fromEntries(this.entries)), { mode: 0o600 });
+      await writeFile(temporary, snapshot, { mode: 0o600 });
       await rename(temporary, this.filePath);
-    }).catch(error => {
-      console.error("[store] Cache persistence failed:", error instanceof Error ? error.message : error);
     });
-    return this.writes;
+    this.writeChain = operation;
+    this.flushing = operation;
+    try { await operation; }
+    catch (error) { this.dirty = true; throw error; }
+    finally { this.flushing = undefined; }
+    if (this.dirty) await this.flush();
   }
 }

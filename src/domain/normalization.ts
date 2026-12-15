@@ -1,5 +1,4 @@
 import {
-  DEFAULT_UPSTREAMS,
   type BehaviorHints,
   type NormalizedStream,
   type ProbePolicy,

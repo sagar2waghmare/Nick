@@ -1,6 +1,8 @@
 export interface PersistentKvLike {
   get(key: string, type?: "json" | "text"): Promise<unknown>;
   put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete?(key: string): Promise<void>;
+  flush?(): Promise<void>;
 }
 
 export interface Env {

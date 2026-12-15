@@ -1,5 +1,18 @@
 import type { NormalizedStream, RankedStream } from "./types.ts";
 
+export function canonicalizeMediaUrl(raw: string): string | null {
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.username || url.password) return null;
+    url.hash = "";
+    url.hostname = url.hostname.toLowerCase();
+    if ((url.protocol === "https:" && url.port === "443") || (url.protocol === "http:" && url.port === "80")) url.port = "";
+    url.searchParams.sort();
+    return url.toString();
+  } catch { return null; }
+}
+
 function keyOf(item: NormalizedStream): string | null {
   const stream = item.stream;
   if (typeof stream.infoHash === "string" && stream.infoHash.trim()) {
@@ -8,12 +21,8 @@ function keyOf(item: NormalizedStream): string | null {
   }
   if (typeof stream.url === "string" && stream.url.trim()) {
     try {
-      const url = new URL(stream.url);
-      url.hash = "";
-      url.hostname = url.hostname.toLowerCase();
-      if ((url.protocol === "https:" && url.port === "443") || (url.protocol === "http:" && url.port === "80")) url.port = "";
-      url.searchParams.sort();
-      return `http:${url.toString()}`;
+      const canonical = canonicalizeMediaUrl(stream.url);
+      return canonical ? `http:${canonical}` : null;
     } catch { return null; }
   }
   return null;
@@ -55,7 +64,9 @@ export function deduplicateRankedStreams(items: RankedStream[]): RankedStream[] 
     if (!primary) { byRelease.set(key, entry); result.push(entry); continue; }
     const direct = !entry.item.stream.infoHash && entry.item.sourceKind !== "p2p";
     if (direct && entry.item.stream.url && entry.item.stream.url !== primary.item.stream.url) {
-      primary.mirrorUrls = [...(primary.mirrorUrls ?? []), entry.item.stream.url];
+      const mirrors = new Set((primary.mirrorUrls ?? []).filter(url => url !== primary.item.stream.url));
+      mirrors.add(entry.item.stream.url);
+      primary.mirrorUrls = [...mirrors];
     }
   }
   return result;

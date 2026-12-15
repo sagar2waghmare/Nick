@@ -1,12 +1,12 @@
 import test from "node:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import app from "../../src/http/app.ts";
-import { deduplicateRankedStreams, deduplicateStreams } from "../../src/domain/deduplication.ts";
+import { canonicalizeMediaUrl, deduplicateRankedStreams, deduplicateStreams } from "../../src/domain/deduplication.ts";
 import { extractStreams, normalizeUpstreamResults } from "../../src/domain/normalization.ts";
-import { probeStreams } from "../../src/services/prober.ts";
+import { probeCacheKeyForUrl, probeStreams } from "../../src/services/prober.ts";
 import { scoreStreams, filterEligibleStreams, qualityBucket, bufferAssessment } from "../../src/domain/ranking.ts";
 import { formatRankedStream } from "../../src/domain/presentation.ts";
 import { createMirrorPlayUrl, resolveMirrorPlay, clearMirrorSetsForTests } from "../../src/services/mirrorFailover.ts";
@@ -16,7 +16,7 @@ import { createServerEnv } from "../../src/entrypoints/serverEnv.ts";
 
 import { installKeepAlivePool } from "../../src/infra/keepAlive.ts";
 import { safeResolverTarget, signResolverTarget } from "../../src/services/resolver.ts";
-import { extractDirectR2Url, isHubCloudLanding } from "../../src/services/hubcloudResolver.ts";
+import { extractDirectR2Url, isHubCloudLanding, resolveHubCloudDirect } from "../../src/services/hubcloudResolver.ts";
 import { JsonTtlStore } from "../../src/infra/persistentStore.ts";
 import { publicBasePath, stripPublicBasePath } from "../../src/http/middleware/basePath.ts";
 import { recordHostProbe, getHostHealth, getHostHealthSummary, HOST_COOLDOWN_MS, HOST_WRITE_THROTTLE_MS } from "../../src/services/hostHealth.ts";
@@ -38,11 +38,13 @@ function item(url: string, overrides: Partial<NormalizedStream> = {}): Normalize
 function kvMock(initial: Record<string, unknown> = {}) {
   const data = new Map(Object.entries(initial));
   const writes: Array<{ key: string; value: string }> = [];
+  const reads: string[] = [];
   const kv = {
-    async get(key: string) { const value = data.get(key); return typeof value === "string" ? JSON.parse(value) : value ?? null; },
-    async put(key: string, value: string) { writes.push({ key, value }); data.set(key, value); }
+    async get(key: string) { reads.push(key); const value = data.get(key); return typeof value === "string" ? JSON.parse(value) : value ?? null; },
+    async put(key: string, value: string) { writes.push({ key, value }); data.set(key, value); },
+    async delete(key: string) { data.delete(key); }
   };
-  return { kv, writes, data };
+  return { kv, writes, reads, data };
 }
 
 test("manifest schema, CORS and supported types", async () => {
@@ -84,7 +86,7 @@ test("health endpoint responds with no-store and CORS headers", async () => {
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Access-Control-Allow-Origin"), "*");
   assert.equal(response.headers.get("Cache-Control"), "no-store");
-  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.4.0", hosts: [] });
+  assert.deepEqual(await response.json(), { status: "ok", service: "stream-optimizer", version: "0.5.0", hosts: [] });
 });
 
 test("encoded episode ID routes and unsupported types reject", async () => {
@@ -454,12 +456,17 @@ test("local JSON TTL store persists entries and expires them", async () => {
   const directory = await mkdtemp(join(tmpdir(), "stream-optimizer-store-"));
   try {
     const file = join(directory, "cache.json");
-    const store = new JsonTtlStore(file, 50);
+    const store = new JsonTtlStore(file, 50, 200);
     await store.put("host:test", JSON.stringify({ okCount: 1 }));
+    for (let index = 0; index < 10; index += 1) await store.put(`burst:${index}`, JSON.stringify({ index }));
+    await assert.rejects(access(file), "writes should remain coalesced until the flush window or explicit flush");
+    await store.flush();
     const restarted = new JsonTtlStore(file, 50);
     assert.deepEqual(await restarted.get("host:test", "json"), { okCount: 1 });
+    assert.deepEqual(await restarted.get("burst:9", "json"), { index: 9 });
     await new Promise(resolve => setTimeout(resolve, 70));
     assert.equal(await restarted.get("host:test", "json"), null);
+    await restarted.flush();
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -524,6 +531,50 @@ test("HubCloud resolver falls back from broken R2 and HTML mirror to a verified 
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("HubCloud resolver bounds candidate checks to three concurrent requests", async () => {
+  const originalFetch = globalThis.fetch;
+  let active = 0;
+  let maxActive = 0;
+  let mediaCalls = 0;
+  globalThis.fetch = async input => {
+    const url = String(input);
+    if (url.includes("hubcloud.mov/drive/")) {
+      return new Response([
+        '<a href="https://pixeldrain.dev/api/file/first">first</a>',
+        '<a href="https://pixeldrain.dev/api/file/second">second</a>',
+        '<a href="https://pixeldrain.dev/api/file/third">third</a>',
+        '<a href="https://pixeldrain.dev/api/file/fourth">fourth</a>'
+      ].join(""), { status: 200, headers: { "content-type": "text/html" } });
+    }
+    mediaCalls += 1;
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    active -= 1;
+    return new Response(new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]), { status: 206, headers: { "content-type": "video/mp4" } });
+  };
+  try {
+    const resolved = await resolveHubCloudDirect("https://hubcloud.mov/drive/bounded", {});
+    assert.equal(resolved, "https://pixeldrain.dev/api/file/first");
+    assert.equal(mediaCalls, 3);
+    assert.equal(maxActive, 3);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("HubCloud resolver enforces a bounded per-fetch timeout and overall deadline", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_input, init) => await new Promise<Response>((_resolve, reject) => {
+    const signal = init?.signal;
+    if (signal?.aborted) { reject(new Error("aborted")); return; }
+    signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+  });
+  const started = Date.now();
+  try {
+    await assert.rejects(resolveHubCloudDirect("https://hubcloud.mov/drive/slow", {}));
+    assert.ok(Date.now() - started < 2_500);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("HubCloud and HubCDN HTML landing URLs remain excluded", async () => {
   const candidates = [
     item("https://sub.hubcloud.mov/drive/abc", { sourceId: "hdhub", stream: { url: "https://sub.hubcloud.mov/drive/abc", name: "Hindi 1080p" } }),
@@ -537,14 +588,17 @@ test("root diagnostic exposes adapter policy and safe KV/config status only", as
   const env: Env = { UPSTREAMS_JSON: JSON.stringify([source({ id: "safe-id", probePolicy: "probe" })]), EXCLUDE_KEYWORDS: "cam, sample", LANGUAGE_FILTER: "hindi", MIN_SEEDERS: "5", MAX_PER_PROVIDER_QUALITY: "1", GLOBAL_BEST_ONLY: "false" };
   const response = await app.fetch(new Request("https://addon.example/"), env);
   const body = await response.json() as any;
-  assert.equal(body.phase, 6);
+  assert.equal(body.phase, 1);
+  assert.equal(body.probePolicy.secondaryTimeoutMs, 1400);
+  assert.equal(body.probePolicy.rangeBytes, 131072);
+  assert.equal(body.filters.maxPerProviderQuality, 1);
   assert.equal(body.adapters[0].id, "safe-id");
   assert.equal(body.adapters[0].probePolicy, "probe");
   assert.equal(body.adapters[0].manifestUrl, "https://adapter.example/manifest.json");
   assert.equal(body.storage.HOST_HEALTH.bound, false);
   assert.equal(body.storage.HOST_HEALTH.driver, "local-json-ttl");
   assert.deepEqual(body.excludeKeywords, ["cam", "sample"]);
-  assert.deepEqual(body.filters, { language: "hindi", languageFallback: "English fills a tier only when no Hindi candidate exists", minSeeders: 5, maxPerSourceTypeQuality: 1, maxStreams: 6, allowedResolutions: ["2160p", "1080p", "720p"], max4kGb: 28, max1080pGb: 18, max720pGb: 8, maxBitrateMbps: { "2160p": 65, "1080p": 24, "720p": 12 }, globalBestOnly: false });
+  assert.deepEqual(body.filters, { language: "hindi", languageFallback: "Other languages fill a tier only when no preferred-language candidate exists", minSeeders: 5, maxPerProviderQuality: 1, maxStreams: 6, allowedResolutions: ["2160p", "1080p", "720p"], max4kGb: 28, max1080pGb: 18, max720pGb: 8, maxBitrateMbps: { "2160p": 65, "1080p": 24, "720p": 12 }, globalBestOnly: false });
   assert.equal(body.resolver.enabled, true);
   assert.equal(JSON.stringify(body).includes("baseUrl"), false);
   assert.equal(JSON.stringify(body).includes("token"), false);
@@ -630,6 +684,23 @@ test("best stream selection keeps one per provider-quality, prefers speed and se
     ["torrentio", "720p", "Hindi release 👤 8"]
   ]);
   assert.equal(ranked.length, 3);
+});
+
+test("MAX_PER_PROVIDER_QUALITY and LANGUAGE_FILTER control provider-tier caps and preferred audio", async () => {
+  const candidates = [
+    item("https://a.example/one.mkv", { sourceId: "provider-a", stream: { url: "https://a.example/one.mkv", name: "Hindi 1080p WEB-DL" } }),
+    item("https://a.example/two.mkv", { sourceId: "provider-a", stream: { url: "https://a.example/two.mkv", name: "Hindi 1080p WEB-DL x265" } }),
+    item("https://b.example/three.mkv", { sourceId: "provider-b", stream: { url: "https://b.example/three.mkv", name: "Hindi 1080p WEB-DL" } })
+  ];
+  const capped = await scoreStreams(candidates, new Map(), { LANGUAGE_FILTER: "off", MAX_PER_PROVIDER_QUALITY: "1" });
+  assert.equal(capped.length, 2);
+  const expanded = await scoreStreams(candidates, new Map(), { LANGUAGE_FILTER: "off", MAX_PER_PROVIDER_QUALITY: "2" });
+  assert.equal(expanded.length, 3);
+  const audio = [
+    item("https://audio.example/hi.mkv", { stream: { url: "https://audio.example/hi.mkv", name: "Hindi 1080p WEB-DL" } }),
+    item("https://audio.example/en.mkv", { stream: { url: "https://audio.example/en.mkv", name: "English 1080p WEB-DL" } })
+  ];
+  assert.deepEqual(filterEligibleStreams(audio, new Map(), { LANGUAGE_FILTER: "english" }).map(x => x.stream.url), ["https://audio.example/en.mkv"]);
 });
 
 test("GLOBAL_BEST_ONLY true returns exactly the single top-ranked stream", async () => {
@@ -1129,6 +1200,39 @@ test("signed ephemeral /play redirects fail over after 403 and never embed mirro
   clearMirrorSetsForTests();
 });
 
+test("persisted /play mirror sets survive a fresh JsonTtlStore and fail over after restart", async () => {
+  clearMirrorSetsForTests();
+  const directory = await mkdtemp(join(tmpdir(), "stream-optimizer-mirror-restart-"));
+  try {
+    const file = join(directory, "cache.json");
+    const storeA = new JsonTtlStore(file);
+    const secret = "restart-simulation-secret-long-enough";
+    const primary = "https://restart-primary.example/video.mkv";
+    const backup = "https://restart-backup.example/video.mkv";
+    const play = new URL(await createMirrorPlayUrl([primary, backup], secret, "https://addon.example", 21_600, storeA));
+    await storeA.flush();
+    const id = play.pathname.split("/").at(-1)!;
+    clearMirrorSetsForTests();
+    const storeB = new JsonTtlStore(file);
+    let calls = 0;
+    const selected = await resolveMirrorPlay(id, play.searchParams.get("e")!, play.searchParams.get("s")!, secret, async () => {
+      calls += 1;
+      return calls === 1 ? new Response("unavailable", { status: 403 }) : new Response(new Uint8Array([1]), { status: 206 });
+    }, 21_600, storeB);
+    assert.equal(selected, backup);
+    assert.equal(calls, 2);
+    const restored = await storeB.get(`mirror:v1:${id}`, "json") as any;
+    assert.equal(typeof restored.createdAt, "number");
+    assert.equal(typeof restored.lastUsedAt, "number");
+    assert.equal(typeof restored.failureTimestamps[primary], "number");
+    assert.deepEqual(restored.urls, [primary, backup]);
+    await storeB.flush();
+  } finally {
+    clearMirrorSetsForTests();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("mirror failover endpoint is gated and health summary redacts hostnames", async () => {
   const disabled = await app.fetch(new Request("https://addon.example/play/0123456789abcdef0123456789abcdef"), { ENABLE_MIRROR_FAILOVER: "false" });
   assert.equal(disabled.status, 404);
@@ -1137,6 +1241,87 @@ test("mirror failover endpoint is gated and health summary redacts hostnames", a
   assert.ok(summary.length > 0);
   assert.equal(JSON.stringify(summary).includes("private-origin.example"), false);
   assert.equal(summary.every(x => x.host.startsWith("host-")), true);
+});
+
+test("PixelDrain canonical URL is probed and cached before signed edge-proxy playback wrapping", async () => {
+  const originalFetch = globalThis.fetch;
+  const cache = kvMock();
+  const rawUrl = "https://PIXELDRAIN.dev:443/api/file/cache-key-test?z=2&a=1#fragment";
+  const canonical = canonicalizeMediaUrl(rawUrl)!;
+  const cacheKey = await probeCacheKeyForUrl(canonical);
+  let mediaHits = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.includes("/stream/movie/")) {
+      return Response.json({ streams: [{ url: rawUrl, name: "Hindi 1080p WEB-DL", behaviorHints: { filename: "Film.2026.1080p.WEB-DL.Hindi.mkv" } }] });
+    }
+    mediaHits += 1;
+    const range = new Headers(init?.headers).get("Range") ?? "";
+    if (range === "bytes=0-131071") {
+      const bytes = new Uint8Array(131072);
+      bytes.set([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 0-131071/1000000" } });
+    }
+    return new Response(new Uint8Array(65536), { status: 206, headers: { "content-type": "video/mp4", "content-range": "bytes 400000-465535/1000000" } });
+  };
+  try {
+    const env: Env = {
+      UPSTREAMS_JSON: JSON.stringify([source({ id: "hdhub", probePolicy: "probe" })]),
+      LANGUAGE_FILTER: "hindi",
+      RESOLVE_CACHE: cache.kv as any,
+      HOST_HEALTH: cache.kv as any,
+      EDGE_PROXY_MODE: "cloudflare",
+      EDGE_PROXY_URL: "https://stream-edge-proxy.example.workers.dev",
+      EDGE_PROXY_SECRET: "edge-proxy-test-secret-never-output",
+      EDGE_PROXY_HOSTS: "pixeldrain.dev"
+    };
+    const request = () => new Request("https://addon.example/stream/movie/tt9876543.json");
+    const first = await app.fetch(request(), env);
+    const firstBody = await first.json() as { streams: Array<{ url: string }> };
+    assert.equal(firstBody.streams.length, 1);
+    const playback = new URL(firstBody.streams[0]!.url);
+    assert.equal(playback.origin, "https://stream-edge-proxy.example.workers.dev");
+    assert.equal(playback.pathname, "/proxy");
+    assert.equal(playback.searchParams.get("url"), canonical);
+    assert.ok(playback.searchParams.get("sig"));
+    assert.ok(cache.writes.some(x => x.key === cacheKey));
+    const firstMediaHits = mediaHits;
+    const second = await app.fetch(request(), env);
+    const secondBody = await second.json() as { streams: Array<{ url: string }> };
+    assert.equal(new URL(secondBody.streams[0]!.url).searchParams.get("url"), canonical);
+    assert.equal(mediaHits, firstMediaHits, "second request should reuse the raw canonical probe cache entry");
+    const cacheReads = cache.reads.filter(key => key.startsWith("probe:v3:"));
+    assert.equal(cacheReads.length, 2);
+    assert.deepEqual(new Set(cacheReads), new Set([cacheKey]));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("/play redirect applies the signed edge proxy only after selecting a raw PixelDrain mirror", async () => {
+  clearMirrorSetsForTests();
+  const originalFetch = globalThis.fetch;
+  const edgeSecret = "play-edge-proxy-test-secret-long-enough";
+  const raw = "https://pixeldrain.dev/api/file/play-test";
+  const play = await createMirrorPlayUrl([raw], "play-route-signing-secret", "https://addon.example");
+  globalThis.fetch = async () => new Response(new Uint8Array([1]), { status: 206 });
+  try {
+    const response = await app.fetch(new Request(play), {
+      ENABLE_MIRROR_FAILOVER: "true",
+      RESOLVE_HMAC_SECRET: "play-route-signing-secret",
+      EDGE_PROXY_MODE: "cloudflare",
+      EDGE_PROXY_URL: "https://stream-edge-proxy.example.workers.dev",
+      EDGE_PROXY_SECRET: edgeSecret,
+      EDGE_PROXY_HOSTS: "pixeldrain.dev"
+    });
+    assert.equal(response.status, 302);
+    const location = new URL(response.headers.get("location")!);
+    assert.equal(location.origin, "https://stream-edge-proxy.example.workers.dev");
+    assert.equal(location.pathname, "/proxy");
+    assert.equal(location.searchParams.get("url"), raw);
+    assert.ok(location.searchParams.get("sig"));
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearMirrorSetsForTests();
+  }
 });
 
 test("edge proxy configuration is a no-op when unset and applies explicit host-scoped URL templates", async () => {

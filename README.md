@@ -1,6 +1,6 @@
-# Stream Optimizer Add-on (v0.4.0)
+# Stream Optimizer Add-on (v0.5.0)
 
-A TypeScript + Hono Stremio/Nuvio stream aggregator for Cloudflare Workers. It fans out to configured add-ons, preserves original stream URLs and playback headers, deduplicates results, performs bounded direct-HTTP health probes, and ranks eligible direct and P2P results. It never proxies or relays video bytes.
+A TypeScript + Hono Stremio/Nuvio stream aggregator for Cloudflare Workers and standalone Node.js. It fans out to configured add-ons, preserves original stream URLs and playback headers, deduplicates results, performs bounded direct-HTTP health probes, and ranks eligible direct and P2P results. The primary optimizer never relays video bytes; an optional separately deployed edge Worker can stream configured PixelDrain traffic without buffering.
 
 ## Requirements
 
@@ -73,7 +73,7 @@ The Cloudflare Worker remains a rollback fallback. The standalone Node.js servic
 
 ## Edge range proxy
 
-The standalone edge-proxy Worker streams upstream response bodies without buffering, forwards GET/HEAD range headers, and only proxies HTTPS targets on its explicit hostname allowlist. Requests require an expiring HMAC-SHA256 token signed with EDGE_PROXY_SECRET. Configure EDGE_PROXY_URL, EDGE_PROXY_SECRET, EDGE_PROXY_HOSTS and EDGE_PROXY_MODE=cloudflare in the Node service to enable it; the default host scope is pixeldrain.dev. The Worker secret is set separately with Wrangler and is never stored in the repository.
+The separately deployed `stream-edge-proxy` Worker streams upstream response bodies without buffering, forwards GET/HEAD range headers, and only proxies HTTPS targets on its explicit hostname allowlist. The primary Stream Optimizer Worker never relays video bytes; proxy wrapping is applied only to the final playback URL after origin probing and ranking. Requests require an expiring HMAC-SHA256 token signed with EDGE_PROXY_SECRET. Configure EDGE_PROXY_URL, EDGE_PROXY_SECRET, EDGE_PROXY_HOSTS and EDGE_PROXY_MODE=cloudflare in the Node service to enable it; the default host scope is pixeldrain.dev. The Worker secret is set separately with Wrangler and is never stored in the repository.
 
 Deploy from the repository root after Wrangler is authenticated:
 - npx wrangler secret put EDGE_PROXY_SECRET --config edge-proxy/wrangler.jsonc
@@ -93,9 +93,9 @@ The Worker compatibility entry remains src/index.ts in Wrangler; it re-exports t
 
 ## Standalone Node.js (Alwaysdata)
 
-Version 0.4.0 adds bitrate-versus-probe-speed buffer scoring (120-minute movie / 45-minute episode defaults when runtime metadata is absent), a secondary 64 KiB Range probe near 40% of known file size, and a shared Node 24 `undici` keep-alive Agent. The probe uses the slower sample for scoring; unknown file sizes skip the second probe and buffer adjustment.
+Version 0.5.0 keeps mirror failover sets in the persistent JSON TTL store so signed `/play/:id` links survive process restarts. JSON cache writes are coalesced with a 200 ms flush window and flushed during graceful shutdown. HubCloud resolution is capped at 5 seconds, four pages, depth two, and three parallel media checks. Bitrate-versus-probe-speed buffer scoring (120-minute movie / 45-minute episode defaults when runtime metadata is absent), a secondary 64 KiB Range probe near 40% of known file size, and a shared Node 24 `undici` keep-alive Agent. The probe uses the slower sample for scoring; unknown file sizes skip the second probe and buffer adjustment.
 
-When `ENABLE_MIRROR_FAILOVER=true`, same-release Direct mirrors are kept as ordered backups behind short-lived signed `/play/:id` URLs. The redirector tests each mirror with a bounded Range request and issues a 302 to the first usable target. Mirror targets and query tokens are held only in the short-lived in-memory map and are never written to logs.
+When `ENABLE_MIRROR_FAILOVER=true`, same-release Direct mirrors are kept as ordered backups behind short-lived signed `/play/:id` URLs. The redirector tests each mirror with a bounded Range request and issues a 302 to the first usable target. Mirror targets, expiry, last-use time and per-mirror failure timestamps are persisted under a short-lived namespaced cache key; signed URLs contain only the opaque set ID, expiry and HMAC. These values are never written to logs.
 
 Optional edge proxying is disabled when `EDGE_PROXY_URL` is empty. To enable a host-scoped URL template, set `EDGE_PROXY_URL` to a URL containing `{url}` (and optionally `{mode}`), `EDGE_PROXY_HOSTS` to comma-separated exact hostnames or suffixes, and `EDGE_PROXY_MODE` to `cloudflare`, `mediaflow`, or `stremthru`. The target URL is percent-encoded into the template.
 
@@ -120,19 +120,19 @@ The signed resolver follows HubCloud's landing page to its first-party link-gene
 
 UPSTREAMS_JSON remains the source registry. The included production configuration uses the HdHub Stremio source (which currently returns direct PixelDrain/R2 links for HDHub4u/4KHDHub releases) and Torrentio. Additional Stremio stream providers can be added as HTTPS manifest sources without changing the shared ranker. A dedicated UHDMovies scraper is not included in this first port; Sootio's HTTP-provider modules were reviewed but not embedded because they are coupled to the wider Sootio runtime and its dependencies.
 
-## Stream selection and playback health (v0.4.0)
+## Stream selection and playback health (v0.5.0)
 
 The optimizer accepts only 2160p/4K, 1080p and 720p. It rejects CAM/HDCAM, TS/HDTS, TC, SCR/DVDSCR, PreDVD, R5, HDRip (including punctuation variants), DVDRip, BRRip and other explicit low-grade labels. Release provenance must identify WEB-DL, WEBRip, BluRay, BDRip or Remux; unknown provenance is rejected rather than assumed clean.
 
-Selection is one best Direct and one best P2P result per resolution (up to six cards). Direct results are ordered ahead of P2P backups. Hindi is preferred within each tier; English-only candidates fill a tier only when that tier has no Hindi candidate. P2P candidates use the configured seeder floor, with a one-seeder fallback only if no candidate reaches the floor.
+Selection keeps up to `MAX_PER_PROVIDER_QUALITY` results per provider and quality tier (default one), up to `MAX_STREAMS` cards. Direct results are ordered ahead of P2P backups. The configured `LANGUAGE_FILTER` is preferred within each tier; other languages fill a tier only when that tier has no preferred-language candidate. Set `LANGUAGE_FILTER=off` to disable language preference filtering. P2P candidates use the configured seeder floor, with a one-seeder fallback only if no candidate reaches the floor.
 
-Direct media URLs (including allowlisted PixelDrain/CDN links) receive an initial 0–128 KiB Range request and, when total size is known, a second 64 KiB Range request near 40% of the file (700 ms secondary budget). At most six candidate URLs are probed concurrently in bounded batches; distinct files on the same CDN host are probed independently. The slower of the two samples feeds buffer scoring. Successful probe results are cached for 15 minutes; failures are cached for at most two minutes.
+Direct media URLs (including allowlisted PixelDrain/CDN links) receive an initial 0–128 KiB Range request and, when total size is known, a second 64 KiB Range request near 40% of the file (1,400 ms secondary budget). At most six candidate URLs are probed with concurrency six in bounded batches; distinct files on the same CDN host are probed independently. The slower of the two samples feeds buffer scoring. Successful probe results are cached for 15 minutes; failures are cached for at most two minutes.
 
 `MAX_STREAMS=6`, `MAX_4K_GB=28`, `MAX_1080P_GB=18`, `MAX_720P_GB=8`, `MAX_4K_BITRATE_MBPS=65`, `MAX_1080P_BITRATE_MBPS=24`, `MAX_720P_BITRATE_MBPS=12` and `PROBE_CACHE_TTL_SECONDS=900` tune the selection. Size and bitrate limits are ranking penalties, not hard exclusions, so a tier is not silently removed when only a large release exists. Set `MAX_STREAMS` lower if your client prefers fewer cards.
 
 The addon redirects clients to direct media/CDN URLs and never proxies video bytes. The HubCloud resolver validates signed CDN targets with a byte-range request and revalidates cached signed URLs before reuse. A third-party CDN can still fail or throttle after the check; no preflight can guarantee zero future playback errors or sustained 4K throughput. Resolver-side upstream failures remain reported as gateway errors rather than being hidden as successful streams.
 
-### v0.4.0 verification
+### v0.5.0 verification
 
 ```bash
 npm run typecheck
@@ -145,7 +145,7 @@ curl -i https://YOUR_HOST/optimizer/stream/movie/tt5074352.json
 
 Check that each response contains at most one Direct and one P2P option for each of 4K/1080p/720p, that no low-grade rip labels appear, and that direct cards with probe metadata show HTTP status/TTFB. For playback validation, open a returned Direct URL and test a small byte range; then measure sustained throughput in the actual player. Do not treat bounded preflight ranges as a sustained-speed guarantee.
 
-The bundled HdHub manifest configuration requests all three quality tiers (`2160p,1080p,720p`). If a particular title still has only one Direct tier after v0.4.0, compare the raw HdHub `/stream/movie/<imdb-id>.json` payload with the optimizer's response: if HdHub itself returns only 4K, the missing 1080p/720p links are upstream availability/configuration, not something the aggregator can synthesize. If the raw payload contains the lower tiers, the ranker now retains them independently of the P2P tier cap.
+The bundled HdHub manifest configuration requests all three quality tiers (`2160p,1080p,720p`). If a particular title still has only one Direct tier after v0.5.0, compare the raw HdHub `/stream/movie/<imdb-id>.json` payload with the optimizer's response: if HdHub itself returns only 4K, the missing 1080p/720p links are upstream availability/configuration, not something the aggregator can synthesize. If the raw payload contains the lower tiers, the ranker now retains them independently of the P2P tier cap.
 
 
 ## v0.3.1 resolver and probe fixes

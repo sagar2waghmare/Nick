@@ -29,6 +29,13 @@ function hasHindiIndicator(item: NormalizedStream): boolean {
   if (explicitHindi) return true;
   return flag && !other;
 }
+function hasPreferredLanguage(item: NormalizedStream, language: string): boolean {
+  if (language === "hindi" || language === "hi" || language === "hin") return hasHindiIndicator(item);
+  if (!language || language === "off" || language === "none" || language === "false") return true;
+  const text = textOf(item);
+  const escaped = language.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, "i").test(text);
+}
 function excludedByKeyword(item: NormalizedStream, env: Env): boolean {
   const text = normalizedTokens(textOf(item));
   const defaults = "cam,hdcam,ts,telesync,hdts,tc,scr,dvdscr,predvd,r5,hdrip";
@@ -184,10 +191,11 @@ export function filterEligibleStreams(items: NormalizedStream[], probes: Map<num
     if (/\[web page\]/i.test(textOf(item)) || isLandingPageHost(item)) return false;
     return true;
   });
-  // Hindi is preferred within each tier; English-only fills a tier only if that tier has no Hindi candidate.
-  const preferred = base.filter(item => {
+  // The configured language is preferred within each tier; unset keeps Hindi as the default.
+  const preferredLanguage = (env.LANGUAGE_FILTER ?? "hindi").trim().toLowerCase();
+  const preferred = !preferredLanguage || ["off", "none", "false"].includes(preferredLanguage) ? base : base.filter(item => {
     const tier = qualityBucket(item);
-    return hasHindiIndicator(item) || !base.some(other => qualityBucket(other) === tier && hasHindiIndicator(other));
+    return hasPreferredLanguage(item, preferredLanguage) || !base.some(other => qualityBucket(other) === tier && hasPreferredLanguage(other, preferredLanguage));
   });
   const p2p = preferred.filter(isP2P);
   const min = Math.max(1, Math.floor(Number(env.MIN_SEEDERS ?? "5") || 5));
@@ -216,11 +224,12 @@ export async function scoreStreams(items: NormalizedStream[], probes: Map<number
       streamClass, badge: badgeOf(item, probe), originalIndex } satisfies RankedStream;
   }).filter(x => x.streamClass !== "degraded").sort(compareRanked);
 
-  const perBucket = 1; // strict one-best-per-Direct/P2P tier
+  const configuredPerBucket = Number(env.MAX_PER_PROVIDER_QUALITY ?? "1");
+  const perBucket = Number.isFinite(configuredPerBucket) ? Math.max(1, Math.min(6, Math.floor(configuredPerBucket))) : 1;
   const selected = new Map<string, RankedStream>();
   for (const candidate of ranked) {
     const mode = isP2P(candidate.item) ? "p2p" : "direct";
-    const key = `${mode}|${qualityBucket(candidate.item)}`;
+    const key = `${mode}|${candidate.item.sourceId}|${qualityBucket(candidate.item)}`;
     const count = [...selected.keys()].filter(k => k.startsWith(key + "|")).length;
     if (count < perBucket) selected.set(`${key}|${count}`, candidate);
   }

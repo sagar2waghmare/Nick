@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { cors } from "hono/cors";
-import { deduplicateRankedStreams, deduplicateStreams } from "../domain/deduplication.ts";
+import { canonicalizeMediaUrl, deduplicateRankedStreams, deduplicateStreams } from "../domain/deduplication.ts";
 import { probeStreams } from "../services/prober.ts";
 import { scoreStreams } from "../domain/ranking.ts";
 import { formatRankedStream } from "../domain/presentation.ts";
@@ -12,7 +12,7 @@ import { applyEdgeProxy } from "../services/edgeProxy.ts";
 import { getFailoverTokenTtlSeconds } from "../config/env.ts";
 import { isHubCloudLanding, resolveHubCloudDirect } from "../services/hubcloudResolver.ts";
 import { extractStreams, getUpstreams, normalizeUpstreamResults } from "../domain/normalization.ts";
-import { GLOBAL_DEADLINE_MS, MAX_CONCURRENT_FETCHES, UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
+import { GLOBAL_DEADLINE_MS, INITIAL_PROBE_RANGE_BYTES, MAX_CONCURRENT_FETCHES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS, UPSTREAM_TIMEOUT_MS } from "../config/constants.ts";
 import type { Env } from "../config/env.ts";
 import type { AddonManifest, UpstreamConfig, UpstreamFetchResult } from "../domain/types.ts";
 
@@ -24,7 +24,7 @@ function addonName(env: Env): string {
 }
 
 function addonVersion(env: Env): string {
-  return env.ADDON_VERSION?.trim() || "0.4.0";
+  return env.ADDON_VERSION?.trim() || "0.5.0";
 }
 
 function manifest(env: Env): AddonManifest {
@@ -121,7 +121,7 @@ app.get("/", c => c.json({
   name: addonName(c.env),
   version: addonVersion(c.env),
   status: "ok",
-  phase: 6,
+  phase: 1,
   adapters: getUpstreams(c.env).map(source => ({
     id: source.id,
     name: source.name,
@@ -131,13 +131,13 @@ app.get("/", c => c.json({
     manifestUrl: source.baseUrl
   })),
   probePolicy: {
-    maxProbesPerRequest: 6,
-    concurrency: 6,
-    timeoutMs: 2500,
-    rangeBytes: 131072,
-    secondaryRangeBytes: 65536,
-    secondaryOffset: 0.4,
-    secondaryTimeoutMs: 700,
+    maxProbesPerRequest: MAX_PROBES_PER_REQUEST,
+    concurrency: MAX_CONCURRENT_PROBES,
+    timeoutMs: PROBE_TIMEOUT_MS,
+    rangeBytes: INITIAL_PROBE_RANGE_BYTES,
+    secondaryRangeBytes: SECONDARY_PROBE_RANGE_BYTES,
+    secondaryOffset: SECONDARY_PROBE_OFFSET,
+    secondaryTimeoutMs: SECONDARY_PROBE_TIMEOUT_MS,
     cacheTtlSeconds: Number(c.env.PROBE_CACHE_TTL_SECONDS ?? "900"),
     globalDeadlineMs: GLOBAL_DEADLINE_MS,
     minimumRemainingBeforeProbeMs: 900
@@ -145,7 +145,7 @@ app.get("/", c => c.json({
   storage: { HOST_HEALTH: { bound: Boolean(c.env.HOST_HEALTH), driver: "local-json-ttl" }, RESOLVE_CACHE: { bound: Boolean(c.env.RESOLVE_CACHE) } },
   excludeKeywords: (c.env.EXCLUDE_KEYWORDS ?? "")
     .split(",").map(value => value.trim()).filter(Boolean),
-  filters: { language: c.env.LANGUAGE_FILTER ?? "hindi", languageFallback: "English fills a tier only when no Hindi candidate exists", minSeeders: Number(c.env.MIN_SEEDERS ?? "5"), maxPerSourceTypeQuality: 1, maxStreams: Number(c.env.MAX_STREAMS ?? "6"), allowedResolutions: ["2160p", "1080p", "720p"], max4kGb: Number(c.env.MAX_4K_GB ?? "28"), max1080pGb: Number(c.env.MAX_1080P_GB ?? "18"), max720pGb: Number(c.env.MAX_720P_GB ?? "8"), maxBitrateMbps: { "2160p": Number(c.env.MAX_4K_BITRATE_MBPS ?? "65"), "1080p": Number(c.env.MAX_1080P_BITRATE_MBPS ?? "24"), "720p": Number(c.env.MAX_720P_BITRATE_MBPS ?? "12") }, globalBestOnly: (c.env.GLOBAL_BEST_ONLY ?? "false").toLowerCase() === "true" },
+  filters: { language: c.env.LANGUAGE_FILTER ?? "hindi", languageFallback: "Other languages fill a tier only when no preferred-language candidate exists", minSeeders: Number(c.env.MIN_SEEDERS ?? "5"), maxPerProviderQuality: Math.max(1, Math.min(6, Math.floor(Number(c.env.MAX_PER_PROVIDER_QUALITY ?? "1") || 1))), maxStreams: Number(c.env.MAX_STREAMS ?? "6"), allowedResolutions: ["2160p", "1080p", "720p"], max4kGb: Number(c.env.MAX_4K_GB ?? "28"), max1080pGb: Number(c.env.MAX_1080P_GB ?? "18"), max720pGb: Number(c.env.MAX_720P_GB ?? "8"), maxBitrateMbps: { "2160p": Number(c.env.MAX_4K_BITRATE_MBPS ?? "65"), "1080p": Number(c.env.MAX_1080P_BITRATE_MBPS ?? "24"), "720p": Number(c.env.MAX_720P_BITRATE_MBPS ?? "12") }, globalBestOnly: (c.env.GLOBAL_BEST_ONLY ?? "false").toLowerCase() === "true" },
   resolver: { enabled: true, type: "signed-redirect", endpoint: "/resolve", providers: ["HubCloud", "R2"] },
   mirrorFailover: { enabled: c.env.ENABLE_MIRROR_FAILOVER === "true", endpoint: "/play/:id", ttlSeconds: getFailoverTokenTtlSeconds(c.env) },
   edgeProxy: { configured: Boolean(c.env.EDGE_PROXY_URL && c.env.EDGE_PROXY_SECRET), mode: c.env.EDGE_PROXY_MODE ?? "cloudflare" },
@@ -176,11 +176,12 @@ app.get("/play/:id", async c => {
   if (!c.env.RESOLVE_HMAC_SECRET) return c.json({ error: "Mirror failover is unavailable" }, 503, { "Cache-Control": "no-store" });
   const target = await resolveMirrorPlay(
     c.req.param("id"), c.req.query("e") ?? "", c.req.query("s") ?? "",
-    c.env.RESOLVE_HMAC_SECRET, fetch, getFailoverTokenTtlSeconds(c.env)
+    c.env.RESOLVE_HMAC_SECRET, fetch, getFailoverTokenTtlSeconds(c.env), c.env.RESOLVE_CACHE
   );
   if (!target) return c.json({ error: "No available mirror" }, 502, { "Cache-Control": "no-store" });
+  const playbackUrl = await applyEdgeProxy(target, c.env);
   c.header("Cache-Control", "no-store");
-  return c.redirect(target, 302);
+  return c.redirect(playbackUrl, 302);
 });
 
 app.get("/manifest.json", c => c.json(manifest(c.env), 200, {
@@ -267,11 +268,13 @@ app.get("/stream/:type/:id", async c => {
         else upstreamResults.push({ source: batch[index]!, streams: [], sourceOrder: offset + index, error: result.reason instanceof Error ? result.reason.message : "Upstream rejected" });
       });
     }
-    const normalizedRaw = normalizeUpstreamResults(upstreamResults).map(item => ({ ...item, mediaType: type as "movie" | "series" }));
+    const normalizedRaw = normalizeUpstreamResults(upstreamResults).map(item => ({
+      ...item,
+      mediaType: type as "movie" | "series",
+      stream: item.stream.url ? { ...item.stream, url: canonicalizeMediaUrl(item.stream.url) ?? item.stream.url } : item.stream
+    }));
     const publicBase = c.env.PUBLIC_BASE_URL || new URL(c.req.url).origin;
-    const normalized = await Promise.all(normalizedRaw.map(async original => {
-      const edgeUrl = original.sourceKind === "direct" && original.stream.url ? await applyEdgeProxy(original.stream.url, c.env) : original.stream.url;
-      const item = edgeUrl && edgeUrl !== original.stream.url ? { ...original, stream: { ...original.stream, url: edgeUrl } } : original;
+    const normalized = await Promise.all(normalizedRaw.map(async item => {
       if (item.sourceKind !== "direct" || !item.stream.url ||
           !isHubCloudLanding(item.stream.url) || !c.env.RESOLVE_HMAC_SECRET) return item;
       const originalUrl = item.stream.url;
@@ -300,10 +303,15 @@ app.get("/stream/:type/:id", async c => {
     const ranked = deduplicateRankedStreams(rankedBeforeReleaseDedupe);
     const streams = await Promise.all(ranked.map(async entry => {
       const formatted = formatRankedStream(entry);
-      if (c.env.ENABLE_MIRROR_FAILOVER !== "true" || !c.env.RESOLVE_HMAC_SECRET ||
-          !entry.item.stream.url || !entry.mirrorUrls?.length) return formatted;
-      const playUrl = await createMirrorPlayUrl([entry.item.stream.url, ...entry.mirrorUrls], c.env.RESOLVE_HMAC_SECRET, publicBase, getFailoverTokenTtlSeconds(c.env));
-      return { ...formatted, url: playUrl };
+      if (c.env.ENABLE_MIRROR_FAILOVER === "true" && c.env.RESOLVE_HMAC_SECRET &&
+          entry.item.stream.url && entry.mirrorUrls?.length) {
+        const playUrl = await createMirrorPlayUrl([entry.item.stream.url, ...entry.mirrorUrls], c.env.RESOLVE_HMAC_SECRET, publicBase, getFailoverTokenTtlSeconds(c.env), c.env.RESOLVE_CACHE);
+        return { ...formatted, url: playUrl };
+      }
+      if (entry.item.sourceKind === "direct" && formatted.url) {
+        return { ...formatted, url: await applyEdgeProxy(formatted.url, c.env) };
+      }
+      return formatted;
     }));
 
     if (c.env.DIAG_TRACE === "1") {

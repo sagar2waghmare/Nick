@@ -100,7 +100,3 @@ export interface AddonManifest {
     configurationRequired: boolean;
   };
 }
-
-
-
-export const DEFAULT_UPSTREAMS: UpstreamConfig[] = [];

@@ -1,12 +1,11 @@
 import { runWithConcurrency } from "../infra/concurrency.ts";
 import { getHostHealth, recordHostProbe } from "./hostHealth.ts";
-import { MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS } from "../config/constants.ts";
+import { INITIAL_PROBE_RANGE_BYTES, MAX_CONCURRENT_PROBES, MAX_PROBES_PER_REQUEST, PROBE_TIMEOUT_MS, SECONDARY_PROBE_OFFSET, SECONDARY_PROBE_RANGE_BYTES, SECONDARY_PROBE_TIMEOUT_MS } from "../config/constants.ts";
 import type { Env } from "../config/env.ts";
 import type { NormalizedStream, ProbeResult } from "../domain/types.ts";
 
-const MAX_RANGE_BYTES = 64 * 1024;
-const INITIAL_RANGE_BYTES = 128 * 1024;
-const SECONDARY_PROBE_TIMEOUT_MS = 1_400;
+const MAX_RANGE_BYTES = SECONDARY_PROBE_RANGE_BYTES;
+const INITIAL_RANGE_BYTES = INITIAL_PROBE_RANGE_BYTES;
 const DEFAULT_PROBE_CACHE_TTL_SECONDS = 15 * 60;
 const MAX_REDIRECT_HOPS = 2;
 const PROBE_CACHE_NAMESPACE = "v3:";
@@ -132,7 +131,7 @@ async function secondaryRangeProbe(
   totalBytes: number,
   globalSignal: AbortSignal
 ): Promise<{ speedMbps?: number; outcome?: "FAIL" | "UNKNOWN"; reason?: string }> {
-  const offset = Math.floor(totalBytes * 0.4);
+  const offset = Math.floor(totalBytes * SECONDARY_PROBE_OFFSET);
   const expected = Math.min(MAX_RANGE_BYTES, totalBytes - offset);
   if (offset <= 0 || expected < 1024) return {};
   const controller = new AbortController();
@@ -357,7 +356,7 @@ async function probeOne(
   }
 }
 
-async function cacheKeyForUrl(url: string): Promise<string> {
+export async function probeCacheKeyForUrl(url: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
   return "probe:" + PROBE_CACHE_NAMESPACE + Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
 }
@@ -365,7 +364,7 @@ async function cacheKeyForUrl(url: string): Promise<string> {
 async function readProbeCache(env: Env, url: string, now: number): Promise<ProbeResult | null> {
   if (!env.RESOLVE_CACHE) return null;
   try {
-    const raw = await env.RESOLVE_CACHE.get(await cacheKeyForUrl(url), "json");
+    const raw = await env.RESOLVE_CACHE.get(await probeCacheKeyForUrl(url), "json");
     if (!raw || typeof raw !== "object") return null;
     const value = raw as ProbeResult;
     if ((value.outcome !== "PASS" && value.outcome !== "FAIL") || typeof value.checkedAt !== "number" ||
@@ -379,7 +378,7 @@ async function writeProbeCache(env: Env, url: string, value: ProbeResult): Promi
   try {
     const configured = Math.max(60, Number(env.PROBE_CACHE_TTL_SECONDS ?? DEFAULT_PROBE_CACHE_TTL_SECONDS) || DEFAULT_PROBE_CACHE_TTL_SECONDS);
     const ttl = value.outcome === "FAIL" ? Math.min(120, configured) : configured;
-    await env.RESOLVE_CACHE.put(await cacheKeyForUrl(url), JSON.stringify(value), { expirationTtl: ttl });
+    await env.RESOLVE_CACHE.put(await probeCacheKeyForUrl(url), JSON.stringify(value), { expirationTtl: ttl });
   } catch { /* cache is best effort */ }
 }
 

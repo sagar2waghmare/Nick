@@ -4,7 +4,7 @@
 - TypeScript + Hono Stremio/Nuvio stream aggregator running on Cloudflare Workers + Cloudflare KV (`HOST_HEALTH`).
 
 ## Hard bans
-- NEVER proxy or relay video streams through the Worker; always return the original upstream `url` and playback headers.
+- The primary Stream Optimizer Worker must never relay video bytes; return the original upstream `url` and playback headers. The optional separately deployed `stream-edge-proxy` Worker is an explicit exception for configured PixelDrain hosts: it streams upstream bytes without buffering and must remain supported.
 - NEVER require a paid VPS, Docker, or paid Debrid services.
 - NEVER put API keys or secrets in the manifest query string.
 - NEVER leave `// TODO` or truncated placeholders in files.

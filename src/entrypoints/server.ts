@@ -38,6 +38,10 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
         console.error("[shutdown] server close failed:", error);
         process.exitCode = 1;
       }
+      void store.flush().catch(error => {
+        console.error("[shutdown] cache flush failed:", error instanceof Error ? error.message : error);
+        process.exitCode = 1;
+      });
     });
   });
 }
