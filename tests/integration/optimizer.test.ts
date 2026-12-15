@@ -293,6 +293,54 @@ test("direct media probes forward normalized behaviorHints proxy request headers
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("HLS Direct candidates pass only after a media playlist and first segment verify with proxy headers", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls: string[] = [];
+  let segmentReferer = "";
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    calls.push(url.endsWith("master.m3u8") ? "master" : url.endsWith("variant.m3u8") ? "variant" : "segment");
+    const headers = new Headers(init?.headers);
+    if (url.endsWith("segment.ts")) {
+      segmentReferer = headers.get("referer") ?? "";
+      const bytes = new Uint8Array(512); bytes[0] = 0x47; bytes[188] = 0x47;
+      return new Response(bytes, { status: 206, headers: { "content-type": "video/mp2t" } });
+    }
+    const body = url.endsWith("master.m3u8")
+      ? "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nvariant.m3u8\n"
+      : "#EXTM3U\n#EXTINF:10,\nsegment.ts\n";
+    return new Response(body, { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } });
+  };
+  try {
+    const candidate = item("https://media.example/master.m3u8", {
+      sourceId: "pengu", sourceKind: "direct", probePolicy: "probe",
+      stream: { url: "https://media.example/master.m3u8", name: "Hindi 1080p WEB-DL",
+        behaviorHints: { notWebReady: true, proxyHeaders: { request: { Referer: "https://adapter.example/" } } } }
+    });
+    const result = await probeStreams([candidate], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.outcome, "PASS");
+    assert.equal(result.get(0)?.reason, "HLS playlist and first media segment verified");
+    assert.deepEqual(calls, ["master", "variant", "segment"]);
+    assert.equal(segmentReferer, "https://adapter.example/");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("HLS candidate with a forbidden first segment fails and cannot clear notWebReady", async () => {
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async input => String(input).endsWith("segment.ts")
+    ? new Response("forbidden", { status: 403, headers: { "content-type": "text/plain" } })
+    : new Response("#EXTM3U\n#EXTINF:10,\nsegment.ts\n", { status: 200, headers: { "content-type": "application/vnd.apple.mpegurl" } });
+  try {
+    const candidate = item("https://media.example/list.m3u8", {
+      sourceId: "pengu", sourceKind: "direct", probePolicy: "probe",
+      stream: { url: "https://media.example/list.m3u8", name: "Hindi 1080p WEB-DL", behaviorHints: { notWebReady: true } }
+    });
+    const result = await probeStreams([candidate], {}, new AbortController().signal);
+    assert.equal(result.get(0)?.outcome, "FAIL");
+    assert.equal(result.get(0)?.reason, "HLS media segment HTTP 403");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("probe cache avoids repeat fetches and records a bounded transfer estimate", async () => {
   const mock = kvMock();
   const env = { RESOLVE_CACHE: mock.kv } as unknown as Env;

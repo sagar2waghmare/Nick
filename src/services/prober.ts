@@ -232,6 +232,118 @@ async function secondaryRangeProbe(
   }
 }
 
+interface BoundedTextSample { text: string; received: number; timedOut: boolean; }
+async function readBoundedText(body: ReadableStream<Uint8Array>, maxBytes: number, timeCapMs: number): Promise<BoundedTextSample> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<{ timeout: true }>(resolve => { timer = setTimeout(() => resolve({ timeout: true }), timeCapMs); });
+  try {
+    while (received < maxBytes) {
+      const next = await Promise.race([reader.read(), timeout]);
+      if ("timeout" in next) { timedOut = true; break; }
+      if (next.done) break;
+      const chunk = next.value ?? new Uint8Array();
+      if (!chunk.length) continue;
+      const take = chunk.subarray(0, Math.min(chunk.byteLength, maxBytes - received));
+      chunks.push(take);
+      received += take.byteLength;
+    }
+  } finally {
+    if (timer) clearTimeout(timer);
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return { text: new TextDecoder("utf-8", { fatal: false }).decode(bytes), received, timedOut };
+}
+
+function hlsReference(text: string): { uri: string; master: boolean } | null {
+  const lines = text.replace(/^\uFEFF/, "").split(/\r?\n/).map(line => line.trim());
+  if (lines[0] !== "#EXTM3U") return null;
+  let variant = false;
+  let segment = false;
+  for (const line of lines.slice(1)) {
+    if (!line) continue;
+    if (line.startsWith("#EXT-X-STREAM-INF:")) { variant = true; continue; }
+    if (variant && !line.startsWith("#")) return { uri: line, master: true };
+    if (line.startsWith("#EXTINF:")) { segment = true; continue; }
+    if (segment && !line.startsWith("#")) return { uri: line, master: false };
+    const part = line.match(/^#EXT-X-PART:.*?URI="([^"]+)"/i);
+    if (part?.[1]) return { uri: part[1], master: false };
+  }
+  return null;
+}
+
+async function probeHlsPlaylist(
+  response: Response,
+  playlistUrl: URL,
+  headers: Headers,
+  host: string,
+  signal: AbortSignal,
+  requestStarted: number,
+  headerMs: number
+): Promise<ProbeResult> {
+  let currentResponse: Response | undefined = response;
+  let currentUrl = playlistUrl;
+  try {
+    for (let depth = 0; depth < 2; depth += 1) {
+      if (!currentResponse?.body) return makeResult("UNKNOWN", host, { status: currentResponse?.status, headerMs, reason: "HLS playlist has no body" });
+      const status = currentResponse.status;
+      const contentType = (currentResponse.headers.get("content-type") ?? "").toLowerCase();
+      if ([403, 404, 410].includes(status) || status >= 500) return makeResult("FAIL", host, { status, headerMs, contentType, reason: `HLS playlist HTTP ${status}` });
+      if (status !== 200 && status !== 206) return makeResult("UNKNOWN", host, { status, headerMs, contentType, reason: `Inconclusive HLS playlist HTTP ${status}` });
+      const sample = await readBoundedText(currentResponse.body, 64 * 1024, 600);
+      currentResponse = undefined;
+      if (sample.timedOut) return makeResult("UNKNOWN", host, { status, headerMs, contentType, reason: "HLS playlist read timed out" });
+      const reference = hlsReference(sample.text);
+      if (!reference) return makeResult("UNKNOWN", host, { status, headerMs, contentType, reason: "Invalid or unsupported HLS playlist" });
+      let nextUrl: URL;
+      try { nextUrl = new URL(reference.uri, currentUrl); }
+      catch { return makeResult("UNKNOWN", host, { status, headerMs, contentType, reason: "Invalid HLS media URI" }); }
+      if (!isAllowedHttpUrl(nextUrl)) return makeResult("FAIL", host, { status, headerMs, contentType, reason: "HLS media URI rejected by SSRF policy" });
+      if (!reference.master) {
+        const segmentHeaders = new Headers(headers);
+        segmentHeaders.set("Range", "bytes=0-65535");
+        const segmentFetch = await fetchWithSafeRedirects(nextUrl, segmentHeaders, signal);
+        currentResponse = segmentFetch.response;
+        const segmentStatus = currentResponse.status;
+        const segmentType = (currentResponse.headers.get("content-type") ?? "").toLowerCase();
+        if ([403, 404, 410].includes(segmentStatus) || segmentStatus >= 500) return makeResult("FAIL", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: `HLS media segment HTTP ${segmentStatus}` });
+        if (segmentStatus !== 200 && segmentStatus !== 206) return makeResult("UNKNOWN", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: `Inconclusive HLS media segment HTTP ${segmentStatus}` });
+        if (segmentType.includes("text/html") || segmentType.includes("text/plain") || segmentType.includes("application/json")) return makeResult("FAIL", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: "HLS media segment returned a text error response" });
+        if (!currentResponse.body) return makeResult("UNKNOWN", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: "HLS media segment has no body" });
+        const segment = await readBoundedSample(currentResponse.body, 64 * 1024, 600, requestStarted);
+        currentResponse = undefined;
+        if (segment.received <= 0 || segment.firstByteMs === undefined) return makeResult("UNKNOWN", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: "HLS media segment returned no bytes" });
+        if (looksLikeTextPayload(segment.firstBytes)) return makeResult("FAIL", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: "HLS media segment contains text instead of media" });
+        const magic = hasMediaMagic(segment.firstBytes);
+        const mediaType = segmentType.startsWith("video/") || segmentType.startsWith("audio/") || segmentType.includes("application/mp4");
+        const binaryType = segmentType.includes("application/octet-stream") || segmentType.includes("binary/octet-stream");
+        if (!mediaType && !(binaryType && (magic || isVideoExtension(segmentFetch.finalUrl.toString()))) && !magic) return makeResult("UNKNOWN", host, { status: segmentStatus, headerMs, contentType: segmentType, reason: "Unrecognized HLS media segment Content-Type" });
+        return makeResult("PASS", host, {
+          status: segmentStatus, headerMs, ttfbMs: segment.firstByteMs, firstByteMs: segment.firstByteMs,
+          contentType: segmentType, supportsRanges: segmentStatus === 206, rangeDegraded: false,
+          confidence: "low", magicByteCheck: magic ? "PASS" : "NOT_APPLICABLE",
+          reason: "HLS playlist and first media segment verified"
+        });
+      }
+      const playlistHeaders = new Headers(headers);
+      playlistHeaders.delete("range");
+      const nextFetch = await fetchWithSafeRedirects(nextUrl, playlistHeaders, signal);
+      currentResponse = nextFetch.response;
+      currentUrl = nextFetch.finalUrl;
+    }
+    return makeResult("UNKNOWN", host, { headerMs, reason: "Nested HLS master playlists are unsupported" });
+  } finally {
+    await currentResponse?.body?.cancel().catch(() => {});
+  }
+}
+
 async function probeOne(item: NormalizedStream, originalHost: string, signal: AbortSignal): Promise<ProbeResult> {
   const originalUrl = item.stream.url;
   if (!originalUrl || signal.aborted) return makeResult("UNKNOWN", originalHost, { reason: "Aborted or missing URL" });
@@ -251,6 +363,11 @@ async function probeOne(item: NormalizedStream, originalHost: string, signal: Ab
     const headerMs = Date.now() - started;
     const status = response.status;
     const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+    if (contentType.includes("mpegurl") || /\.m3u8(?:$|\?)/i.test(original.pathname)) {
+      const hlsResult = await probeHlsPlaylist(response, fetched.finalUrl, headers, originalHost, controller.signal, started, headerMs);
+      response = undefined;
+      return hlsResult;
+    }
     if ([403, 404, 410].includes(status) || status >= 500) return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: `HTTP ${status}` });
     if (contentType.includes("text/html") || contentType.includes("text/plain")) return makeResult("FAIL", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: "Text error response" });
     if (contentType.includes("application/json")) return makeResult("UNKNOWN", originalHost, { status, headerMs, ttfbMs: headerMs, contentType, probeState: "PROBED", reason: "JSON response is not a media stream" });
